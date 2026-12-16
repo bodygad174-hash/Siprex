@@ -22,8 +22,8 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "GeminiVisionSolver"
-private const val PRIMARY_TIMEOUT_MS = 15_000L
-private const val FALLBACK_TIMEOUT_MS = 22_000L
+private const val PRIMARY_TIMEOUT_MS = 14_000L
+private const val FALLBACK_TIMEOUT_MS = 20_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -122,7 +122,7 @@ class GeminiTrainingAssistant {
                         "4. تنسيق الإجابة الدقيق (ممنوع دمج رقم الاختيار مع الإجابة بنقطة مثل \"3.60\"):\n" +
                         "   - للاختيارات: أعد **قيمة الإجابة الفعلية الكاملة فقط** بدون رقم الاختيار (مثال: \"60\") مع isManualInput = false.\n" +
                         "   - للإدخال الحر/النصي: أعد الناتج **الكامل الحساس لحالة الأحرف بالضبط** بدون مسافات زائدة (مثل \"Alex_9\", \"Cairo_7\", \"GAD_5\", \"true\", \"10\") في shortAnswer و copyValue مع isManualInput = true.\n" +
-                        "5. إذا أُرسل activeQuestionHint، تحقق فقط من إجابة الطالب الحالية: NONE أو CORRECT (صمت تام وإخفاء) أو WRONG (تنبيه بالصواب مع detectedUserInput)." +
+                        "5. إذا أُرسل activeQuestionHint وكان **نفس** السؤال ما زال ظاهراً، تحقق من إجابة الطالب الحالية: NONE أو CORRECT (صمت تام وإخفاء) أو WRONG (تنبيه بالصواب مع detectedUserInput). أما إذا تغيّر السؤال أو ظهر سؤال جديد فتجاهل التلميح السابق فوراً وحل السؤال الجديد وأعد إجابته كاملة." +
                         WebFundamentalsKnowledge.SYSTEM_RULES
                 )
             },
@@ -137,12 +137,12 @@ class GeminiTrainingAssistant {
         )
 
     private val primaryVisionModel by lazy {
-        // gemini-4-hydrogen: أعلى دقة في تحليل الكود والأسئلة المتجاورة والصور
+        // gemini-4-hydrogen (LOW): النموذج الأساسي الأدق الذي يعطي إجابات صحيحة مع سرعة عالية
         createVisionModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
     private val fallbackVisionModel by lazy {
-        // gemini-3.5-flash-lite: احتياطي سريع مع ThinkingLevel.LOW للحفاظ على دقة تتبّع الكود
+        // gemini-3.5-flash-lite (LOW): احتياطي سريع مع الحفاظ على دقة التتبع
         createVisionModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.LOW)
     }
 
@@ -185,8 +185,7 @@ class GeminiTrainingAssistant {
         activeQuestionHint: String? = null
     ): ScreenScanResult {
         val hintText = if (!activeQuestionHint.isNullOrBlank()) {
-            "\nالسؤال النشط المقفل وإجابته الصحيحة: ($activeQuestionHint). " +
-                "تحقق فقط من إجابة الطالب الحالية: NONE أو CORRECT أو WRONG."
+            "\nتلميح السؤال السابق: ($activeQuestionHint). إذا كان نفس السؤال ما زال ظاهراً فتحقق من اختيار/إدخال الطالب (NONE/CORRECT/WRONG). أما إذا ظهر سؤال جديد أو مختلف، فتجاهل التلميح وحل السؤال الجديد فوراً وأعد إجابته الكاملة."
         } else {
             ""
         }

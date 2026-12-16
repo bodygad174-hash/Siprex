@@ -452,9 +452,7 @@ class FloatingBubbleService : Service() {
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
                                 fp.isNotBlank() && fp != lockedQuestionFingerprint && result.answers.size >= lockedAnswerCount && result.answers.isNotEmpty() -> {
-                                    // سؤال جديد فعلياً — وميض قصير ثم قفل وعرض الإجابة
-                                    BubbleStateBus.showCaptureFlash()
-                                    delay(CAPTURE_FLASH_MS)
+                                    // سؤال جديد — عرض الإجابة الجديدة فوراً بدون أي تأخير إضافي
                                     lockAndShowAnswer(fp, result.answers)
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
@@ -933,15 +931,15 @@ class FloatingBubbleService : Service() {
         private const val CHANNEL_ID = "tofas_bubble_watcher_channel"
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
-        private const val CAPTURE_FLASH_MS = 350L
-        private const val STABILITY_DEBOUNCE_MS = 180L
-        private const val STABILITY_CHECK_STEP_MS = 80L
-        private const val SCAN_INTERVAL_IDLE_MS = 180L
-        private const val SCAN_INTERVAL_SHOWN_MS = 900L
-        private const val SCAN_INTERVAL_UNCHANGED_MS = 150L
-        private const val SCAN_INTERVAL_KEYBOARD_MS = 500L
-        private const val FRAME_CAPTURE_THROTTLE_MS = 250L
-        private const val MAX_CAPTURE_WIDTH = 800
+        private const val CAPTURE_FLASH_MS = 200L
+        private const val STABILITY_DEBOUNCE_MS = 80L
+        private const val STABILITY_CHECK_STEP_MS = 40L
+        private const val SCAN_INTERVAL_IDLE_MS = 80L
+        private const val SCAN_INTERVAL_SHOWN_MS = 350L
+        private const val SCAN_INTERVAL_UNCHANGED_MS = 80L
+        private const val SCAN_INTERVAL_KEYBOARD_MS = 400L
+        private const val FRAME_CAPTURE_THROTTLE_MS = 120L
+        private const val MAX_CAPTURE_WIDTH = 720
 
         fun start(context: Context) {
             val intent = Intent(context, FloatingBubbleService::class.java)
