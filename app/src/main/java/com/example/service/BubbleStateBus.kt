@@ -20,20 +20,30 @@ enum class BubbleConnectionStatus {
 }
 
 /**
- * مراحل دورة الفقاعة العائمة (3 مراحل واضحة + خطأ + تنبيه):
- * 1) QUESTION_DETECTED -> «تم اكتشاف سؤال برمجة»
- * 2) QUESTION_READING / SOLVING -> «تمت قراءة السؤال بنجاح» ثم «تمت قراءة السؤال — جارٍ الحل...»
- * 3) ANSWER_READY -> «الحل: ...»
+ * حالة المسار الخلفي بشكل منفصل تماماً عن حالة ظهور الفقاعة على الشاشة.
+ */
+enum class PipelinePhase {
+    IDLE,              // لا يوجد سؤال نشط
+    DETECTED,          // تم اكتشاف سؤال برمجة (الظهور الأول)
+    READING_CONFIRMED, // تمت قراءة السؤال بنجاح (تحديث نفس الظهور الأول)
+    SOLVING,           // جارٍ الحل في الخلفية (الفقاعة مخفية تماماً)
+    SOLUTION_READY,    // الحل الكامل جاهز للعرض (الظهور الثاني)
+    MONITORING_ANSWER, // الفقاعة مخفية والمراقبة الخلفية مستمرة للتحقق من إجابة المستخدم
+    COMPLETED          // تمت الإجابة بشكل صحيح — مكتمل بصمت دون أي ظهور
+}
+
+/**
+ * مراحل ظهور الفقاعة العائمة (تظهر فقط في 3 حالات: الاكتشاف+القراءة، الحل الكامل، تنبيه الخطأ المؤقت).
  */
 enum class BubbleDisplayMode {
     HIDDEN,            // مخفية تماماً (GONE)
     CAPTURE_FLASH,     // متوافق مع النسخ السابقة
-    QUESTION_DETECTED, // المرحلة 1: تم اكتشاف سؤال برمجة
-    QUESTION_READING,  // المرحلة 2: تمت قراءة السؤال بنجاح
-    SOLVING,           // المرحلة 2b: جارٍ تحليل السؤال وحله...
-    ANSWER_READY,      // المرحلة 3: عرض الحل النهائي الكامل
+    QUESTION_DETECTED, // الظهور الأول (أ): تم اكتشاف سؤال برمجة
+    QUESTION_READING,  // الظهور الأول (ب): تمت قراءة السؤال بنجاح (نفس الفقاعة)
+    SOLVING,           // مخفية تماماً في منطق العرض الجديد (للإبقاء على التوافق النوعي فقط)
+    ANSWER_READY,      // الظهور الثاني: عرض الحل النهائي الكامل
     ANSWER,            // متوافق مع النسخ السابقة
-    WRONG_ALERT,       // تنبيه مدمج عند اكتشاف إجابة خاطئة
+    WRONG_ALERT,       // الظهور الثالث (مؤقت): تنبيه عند اكتشاف إجابة خاطئة
     ERROR              // رسالة خطأ واضحة دون اختلاق إجابة
 }
 
@@ -55,6 +65,7 @@ data class BubbleState(
     val isServiceRunning: Boolean = false,
     val isAutoWatchActive: Boolean = false,
     val displayMode: BubbleDisplayMode = BubbleDisplayMode.HIDDEN,
+    val pipelinePhase: PipelinePhase = PipelinePhase.IDLE,
     val isQuestionVisible: Boolean = false,
     val isExpanded: Boolean = true,
     val isDarkTheme: Boolean = true,
@@ -135,6 +146,7 @@ object BubbleStateBus {
                 isServiceRunning = running,
                 isAutoWatchActive = if (!running) false else it.isAutoWatchActive,
                 displayMode = if (!running) BubbleDisplayMode.HIDDEN else it.displayMode,
+                pipelinePhase = if (!running) PipelinePhase.IDLE else it.pipelinePhase,
                 isQuestionVisible = if (!running) false else it.isQuestionVisible,
                 activeQuestionId = if (!running) "" else it.activeQuestionId,
                 stageMessage = if (!running) "" else it.stageMessage,
@@ -200,12 +212,14 @@ object BubbleStateBus {
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId == questionId &&
-                current.displayMode != BubbleDisplayMode.HIDDEN
+                current.pipelinePhase != PipelinePhase.IDLE &&
+                current.pipelinePhase != PipelinePhase.COMPLETED
             ) {
                 return@update current
             }
             current.copy(
                 displayMode = BubbleDisplayMode.QUESTION_DETECTED,
+                pipelinePhase = PipelinePhase.DETECTED,
                 isQuestionVisible = true,
                 activeQuestionId = questionId,
                 stageMessage = "تم اكتشاف سؤال برمجة",
@@ -223,7 +237,7 @@ object BubbleStateBus {
     }
 
     /**
-     * المرحلة 2: تأكيد حقيقي بنجاح استخراج نص السؤال قبل الحل.
+     * الظهور الأول (ب): تحديث نفس الفقاعة لتأكيد نجاح استخراج نص السؤال.
      */
     fun showQuestionReadingSucceeded(questionId: String) {
         var emitted: BubbleState? = null
@@ -236,6 +250,7 @@ object BubbleStateBus {
             }
             current.copy(
                 displayMode = BubbleDisplayMode.QUESTION_READING,
+                pipelinePhase = PipelinePhase.READING_CONFIRMED,
                 isQuestionVisible = true,
                 activeQuestionId = questionId.ifBlank { current.activeQuestionId },
                 stageMessage = "تمت قراءة السؤال بنجاح",
@@ -249,7 +264,7 @@ object BubbleStateBus {
     }
 
     /**
-     * المرحلة 2b: إظهار حالة التحليل والحل مباشرة بعد تأكيد قراءة السؤال.
+     * مرحلة الحل: إخفاء الفقاعة تماماً بدون أي رسالة معالجة أو حالة وسيطة مع استمرار العمل في الخلفية.
      */
     fun showSolving(questionId: String) {
         var emitted: BubbleState? = null
@@ -261,13 +276,13 @@ object BubbleStateBus {
                 return@update current
             }
             current.copy(
-                displayMode = BubbleDisplayMode.SOLVING,
-                isQuestionVisible = true,
+                displayMode = BubbleDisplayMode.HIDDEN,
+                pipelinePhase = PipelinePhase.SOLVING,
+                isQuestionVisible = false,
                 activeQuestionId = questionId.ifBlank { current.activeQuestionId },
-                stageMessage = "جارٍ تحليل السؤال وحله...",
-                shortAnswerText = "جارٍ تحليل السؤال وحله...",
+                stageMessage = "",
+                shortAnswerText = "",
                 connectionStatus = BubbleConnectionStatus.SYNCING,
-                lastStatusMessage = "جارٍ تحليل السؤال وحله...",
                 updateTick = current.updateTick + 1
             ).also { emitted = it }
         }
@@ -344,6 +359,7 @@ object BubbleStateBus {
             }
             current.copy(
                 displayMode = BubbleDisplayMode.ANSWER_READY,
+                pipelinePhase = PipelinePhase.SOLUTION_READY,
                 isQuestionVisible = true,
                 isExpanded = true,
                 activeQuestionId = questionId.ifBlank { current.activeQuestionId },
@@ -434,17 +450,35 @@ object BubbleStateBus {
     }
 
     /**
-     * تنبيه مدمج عند اكتشاف إجابة خاطئة من الطالب قبل الضغط على تأكيد/إرسال.
+     * الظهور الثالث (مؤقت فقط): تنبيه عند اكتشاف إجابة خاطئة من الطالب مع إبقاء المراقبة الخلفية نشطة.
      */
-    fun showWrongAnswerAlert(expectedDisplay: String, copyPayload: String, isManualInput: Boolean) {
+    fun showWrongAnswerAlert(
+        expectedDisplay: String,
+        copyPayload: String,
+        isManualInput: Boolean,
+        explanation: String? = null,
+        questionId: String = ""
+    ) {
         val compact = sanitizeAnswerValue(expectedDisplay, preserveNewlines = isManualInput)
+        val cleanExplanation = explanation?.trim()?.takeIf { it.isNotEmpty() }
+        val alertText = buildString {
+            append("إجابتك غلط، الإجابة الصحيحة هي: ")
+            append(compact)
+            if (cleanExplanation != null) {
+                append("\n")
+                append(cleanExplanation)
+            }
+        }
         var emitted: BubbleState? = null
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.WRONG_ALERT,
+                pipelinePhase = PipelinePhase.MONITORING_ANSWER,
                 isQuestionVisible = true,
                 isExpanded = true,
-                shortAnswerText = "خطأ ← $compact",
+                activeQuestionId = questionId.ifBlank { it.activeQuestionId },
+                stageMessage = "تنبيه إجابة خاطئة",
+                shortAnswerText = alertText,
                 shortAnswerCode = null,
                 isManualInputMode = isManualInput,
                 copyPayload = copyPayload,
@@ -456,20 +490,72 @@ object BubbleStateBus {
     }
 
     /**
-     * الانتقال للسؤال التالي أو الإخفاء الفوري.
+     * إخفاء الفقاعة تماماً مع استمرار مراقبة إجابة الطالب في الخلفية (دون إلغاء الجلسة أو المسار الخلفي).
      */
-    fun nextAnswerOrHide() {
-        hideForNoQuestion()
+    fun hideAndMonitorAnswer(questionId: String = "") {
+        var emitted: BubbleState? = null
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.HIDDEN,
+                pipelinePhase = PipelinePhase.MONITORING_ANSWER,
+                isQuestionVisible = false,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = "",
+                shortAnswerText = "",
+                shortAnswerCode = null,
+                connectionStatus = BubbleConnectionStatus.IDLE,
+                updateTick = current.updateTick + 1
+            ).also { updated -> emitted = updated }
+        }
+        emitted?.let(::emitStage)
     }
 
     /**
-     * إخفاء الفقاعة تماماً (GONE) عند الإغلاق أو عدم وجود سؤال نشط.
+     * إكمال السؤال داخلياً عند اكتشاف إجابة صحيحة — الفقاعة تظل مخفية تماماً بدون أي رسالة نجاح.
+     */
+    fun markQuestionCompleted(questionId: String = "") {
+        var emitted: BubbleState? = null
+        _state.update { current ->
+            current.copy(
+                displayMode = BubbleDisplayMode.HIDDEN,
+                pipelinePhase = PipelinePhase.COMPLETED,
+                isQuestionVisible = false,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = "",
+                shortAnswerText = "",
+                shortAnswerCode = null,
+                orderedAnswers = emptyList(),
+                isManualInputMode = false,
+                copyPayload = "",
+                connectionStatus = BubbleConnectionStatus.IDLE,
+                updateTick = current.updateTick + 1
+            ).also { updated -> emitted = updated }
+        }
+        emitted?.let(::emitStage)
+    }
+
+    /**
+     * الانتقال للسؤال التالي أو الإخفاء الفوري.
+     */
+    fun nextAnswerOrHide() {
+        hideAndMonitorAnswer()
+    }
+
+    /**
+     * إخفاء الفقاعة تماماً (GONE) عند إيقاف الخدمة أو عدم وجود سؤال نشط.
      */
     fun hideForNoQuestion() {
         var emitted: BubbleState? = null
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.HIDDEN,
+                pipelinePhase = PipelinePhase.IDLE,
                 isQuestionVisible = false,
                 activeQuestionId = "",
                 stageMessage = "",

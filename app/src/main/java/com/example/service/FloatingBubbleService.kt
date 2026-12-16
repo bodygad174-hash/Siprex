@@ -107,6 +107,7 @@ class FloatingBubbleService : Service() {
     private var lockedIsManualInput: Boolean = false
     private var lockedWrongAttemptKey: String = ""
     private var lockedAnswerCount: Int = 0
+    private val completedQuestionIds = mutableSetOf<String>()
     private var consecutiveErrors: Int = 0
     private var lastAnalyzedFrameHash: Long = 0L
     private var pendingFrameHash: Long = 0L
@@ -114,6 +115,8 @@ class FloatingBubbleService : Service() {
     private var lastUpdateTick: Int = -1
     private var keyboardPaused: Boolean = false
     private var activePipelineJob: Job? = null
+    private var solutionAutoHideJob: Job? = null
+    private var wrongAlertAutoHideJob: Job? = null
     private var pipelineGeneration: Long = 0L
     private var cachedDetectionHash: Long = 0L
     private var cachedDetection: QuestionDetectionResult? = null
@@ -411,14 +414,12 @@ class FloatingBubbleService : Service() {
                         keyboardPaused = false
 
                         if (!quickDetect.hasProgrammingQuestion) {
-                            // إطار غير مهم أو لا يحتوي على سؤال برمجة: لا نُلغي سؤالاً نشطاً صالحاً
+                            // إطار غير مهم أو لا يحتوي على سؤال برمجة: لا نُلغي سؤالاً نشطاً ولا نُظهر الفقاعة
                             lastAnalyzedFrameHash = currentHash
-                            val hasActiveValidQuestion = activeId.isNotEmpty() && (
-                                currentMode == BubbleDisplayMode.QUESTION_DETECTED ||
-                                    currentMode == BubbleDisplayMode.QUESTION_READING ||
-                                    currentMode == BubbleDisplayMode.SOLVING ||
-                                    currentMode == BubbleDisplayMode.ANSWER_READY ||
-                                    lockedQuestionFingerprint.isNotEmpty()
+                            val hasActiveValidQuestion = lockedQuestionFingerprint.isNotEmpty() || (
+                                activeId.isNotEmpty() &&
+                                    BubbleStateBus.state.value.pipelinePhase != PipelinePhase.IDLE &&
+                                    BubbleStateBus.state.value.pipelinePhase != PipelinePhase.COMPLETED
                                 )
                             if (!hasActiveValidQuestion && currentMode != BubbleDisplayMode.ERROR) {
                                 BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
@@ -428,30 +429,104 @@ class FloatingBubbleService : Service() {
                         }
 
                         val detectedId = quickDetect.questionId.ifBlank { "q_$currentHash" }
-                        val isSameActiveQuestion = detectedId == lockedQuestionFingerprint ||
-                            (detectedId == activeId && (
-                                currentMode == BubbleDisplayMode.QUESTION_DETECTED ||
-                                    currentMode == BubbleDisplayMode.QUESTION_READING ||
-                                    currentMode == BubbleDisplayMode.SOLVING ||
-                                    currentMode == BubbleDisplayMode.ANSWER_READY
-                                ))
-                        if (isSameActiveQuestion && !shouldCancelActiveQuestion(
-                                hasProgrammingQuestion = true,
-                                newQuestionId = detectedId,
-                                activeQuestionId = activeId
-                            )
-                        ) {
+
+                        // السؤال مكتمل بالفعل (أجاب الطالب إجابة صحيحة) -> تجاهل تام وانتظار سؤال جديد
+                        if (detectedId in completedQuestionIds) {
                             lastAnalyzedFrameHash = currentHash
                             delay(SCAN_INTERVAL_SHOWN_MS)
                             continue
                         }
 
-                        // تم التأكد من ظهور سؤال برمجة مختلف -> إلغاء المهمة السابقة فقط الآن
+                        // مراقبة خفية لإجابة المستخدم على السؤال الحالي المقفل (دون إعادة إظهار مراحل الاكتشاف أو الحل)
+                        if (lockedQuestionFingerprint.isNotEmpty() && detectedId == lockedQuestionFingerprint) {
+                            val currentPhase = BubbleStateBus.state.value.pipelinePhase
+                            if (currentPhase == PipelinePhase.SOLVING) {
+                                lastAnalyzedFrameHash = currentHash
+                                delay(SCAN_INTERVAL_SHOWN_MS)
+                                continue
+                            }
+                            recycleInFinally = false
+                            try {
+                                val cached = cachedDetection
+                                val detection = if (cached != null && cachedDetectionHash == currentHash && cached.readSucceeded) {
+                                    cached.copy(questionId = detectedId, detectDurationMs = 0L)
+                                } else {
+                                    val fresh = geminiSolver.readQuestionText(
+                                        screenshot = bitmapCopy,
+                                        knownQuestionId = detectedId
+                                    )
+                                    if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
+                                        cachedDetectionHash = currentHash
+                                        cachedDetection = fresh
+                                    }
+                                    fresh
+                                }
+                                if (detection.readSucceeded && detection.questions.isNotEmpty()) {
+                                    val checkResult = geminiSolver.solveExtractedQuestions(
+                                        detection = detection,
+                                        activeQuestionHint = lockedExpectedDisplay
+                                    )
+                                    when (checkResult.userAnswerCheck) {
+                                        UserAnswerCheck.CORRECT -> {
+                                            // إكمال صامت تماماً: لا فقاعة ولا رسالة نجاح
+                                            completedQuestionIds.add(detectedId)
+                                            clearQuestionLock()
+                                            BubbleStateBus.markQuestionCompleted(detectedId)
+                                        }
+                                        UserAnswerCheck.WRONG -> {
+                                            val attemptKey = checkResult.detectedUserInput.trim()
+                                            if (shouldShowWrongAnswerAlert(attemptKey, lockedWrongAttemptKey)) {
+                                                lockedWrongAttemptKey = attemptKey
+                                                BubbleStateBus.showWrongAnswerAlert(
+                                                    expectedDisplay = lockedExpectedDisplay,
+                                                    copyPayload = lockedCopyPayload,
+                                                    isManualInput = lockedIsManualInput,
+                                                    explanation = checkResult.explanation,
+                                                    questionId = detectedId
+                                                )
+                                            }
+                                        }
+                                        UserAnswerCheck.NONE,
+                                        UserAnswerCheck.UNKNOWN -> {
+                                            // لا توجد إجابة مؤكدة مرسلة بعد — إبقاء الفقاعة مخفية ومتابعة المراقبة
+                                        }
+                                    }
+                                }
+                                lastAnalyzedFrameHash = currentHash
+                                nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                            } finally {
+                                bitmapCopy.recycle()
+                            }
+                            delay(nextDelayMs)
+                            continue
+                        }
+
+                        // تجنب تكرار معالجة سؤال قيد التحليل حالياً
+                        val currentPhase = BubbleStateBus.state.value.pipelinePhase
+                        val isSameInFlightQuestion = detectedId == activeId && (
+                            currentPhase == PipelinePhase.DETECTED ||
+                                currentPhase == PipelinePhase.READING_CONFIRMED ||
+                                currentPhase == PipelinePhase.SOLVING
+                            )
+                        if (isSameInFlightQuestion && !shouldCancelActiveQuestion(
+                                hasProgrammingQuestion = true,
+                                newQuestionId = detectedId,
+                                activeQuestionId = activeId
+                            )
+                        ) {
+                            geminiSolver.metrics.recordDuplicateSkip()
+                            lastAnalyzedFrameHash = currentHash
+                            delay(SCAN_INTERVAL_SHOWN_MS)
+                            continue
+                        }
+
+                        // تم التأكد من ظهور سؤال برمجة جديد -> إلغاء المهمة السابقة وبدء الدورة من الخطوة 1
+                        solutionAutoHideJob?.cancel()
+                        wrongAlertAutoHideJob?.cancel()
                         val generation = ++pipelineGeneration
                         activePipelineJob?.cancel()
-                        val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty() &&
-                            lockedQuestionFingerprint == detectedId
-                        val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
+                        val isLockedOnQuestion = false
+                        val activeHint: String? = null
 
                         recycleInFinally = false
                         val pipelineJob = serviceScope.launch {
@@ -498,7 +573,7 @@ class FloatingBubbleService : Service() {
                                     },
                                     onSolving = { qId ->
                                         if (generation == pipelineGeneration && qId != dismissedFingerprint) {
-                                            // المرحلة 2b: جارٍ تحليل السؤال وحله...
+                                            // الخطوة 2: إخفاء الفقاعة تماماً أثناء التحليل والحل بدون أي رسالة وسيطة
                                             BubbleStateBus.showSolving(qId)
                                         }
                                     },
@@ -506,25 +581,18 @@ class FloatingBubbleService : Service() {
                                         if (generation != pipelineGeneration) return@runThreeStagePipeline
                                         solveMs = result.analysisDurationMs
                                         val displayStartMs = System.currentTimeMillis()
-                                        if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
-                                            BubbleStateBus.hideForNoQuestion()
-                                        } else if (isLockedOnQuestion && qId == lockedQuestionFingerprint && result.userAnswerCheck == UserAnswerCheck.WRONG) {
-                                            val attemptKey = result.detectedUserInput.ifBlank { "wrong_attempt" }
-                                            if (attemptKey != lockedWrongAttemptKey) {
-                                                lockedWrongAttemptKey = attemptKey
-                                                BubbleStateBus.showWrongAnswerAlert(
-                                                    expectedDisplay = lockedExpectedDisplay,
-                                                    copyPayload = lockedCopyPayload,
-                                                    isManualInput = lockedIsManualInput
-                                                )
-                                            }
+                                        if (qId in completedQuestionIds) {
+                                            BubbleStateBus.markQuestionCompleted(qId)
+                                        } else if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
+                                            BubbleStateBus.hideAndMonitorAnswer(qId)
                                         } else {
+                                            // الخطوة 3: الظهور الثاني — عرض الحل الكامل
                                             lockAndShowAnswer(qId, result.answers)
                                         }
                                         val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
                                         val readMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
                                         val totalMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
-                                        val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms read=${readMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms"
+                                        val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms read=${readMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms model=${result.modelUsed} esc=${result.escalated} | ${geminiSolver.metrics.formatCompactSummary()}"
                                         BubbleStateBus.setStageTimings(timingText)
                                         Log.d(TAG, "Pipeline timings: $timingText")
                                     },
@@ -644,6 +712,12 @@ class FloatingBubbleService : Service() {
     private fun stopScreenWatching() {
         scanJob?.cancel()
         scanJob = null
+        activePipelineJob?.cancel()
+        activePipelineJob = null
+        solutionAutoHideJob?.cancel()
+        solutionAutoHideJob = null
+        wrongAlertAutoHideJob?.cancel()
+        wrongAlertAutoHideJob = null
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
@@ -660,6 +734,7 @@ class FloatingBubbleService : Service() {
         pendingFrameHash = 0L
         pendingFrameStableSinceMs = 0L
         keyboardPaused = false
+        completedQuestionIds.clear()
         clearQuestionLock()
         mediaProjection?.stop()
         mediaProjection = null
@@ -682,6 +757,32 @@ class FloatingBubbleService : Service() {
         lockedIsManualInput = shownState.isManualInputMode
         lockedWrongAttemptKey = ""
         BubbleStateBus.setDiagnosticStatus("جاهز (${answers.size} سؤال)")
+    }
+
+    private fun scheduleSolutionAutoHide(questionId: String) {
+        solutionAutoHideJob?.cancel()
+        solutionAutoHideJob = serviceScope.launch {
+            delay(SOLUTION_AUTO_HIDE_MS)
+            val state = BubbleStateBus.state.value
+            if (state.displayMode == BubbleDisplayMode.ANSWER_READY &&
+                (questionId.isBlank() || state.activeQuestionId == questionId)
+            ) {
+                BubbleStateBus.hideAndMonitorAnswer(questionId.ifBlank { state.activeQuestionId })
+            }
+        }
+    }
+
+    private fun scheduleWrongAlertAutoHide(questionId: String) {
+        wrongAlertAutoHideJob?.cancel()
+        wrongAlertAutoHideJob = serviceScope.launch {
+            delay(WRONG_ALERT_AUTO_HIDE_MS)
+            val state = BubbleStateBus.state.value
+            if (state.displayMode == BubbleDisplayMode.WRONG_ALERT &&
+                (questionId.isBlank() || state.activeQuestionId == questionId)
+            ) {
+                BubbleStateBus.hideAndMonitorAnswer(questionId.ifBlank { state.activeQuestionId })
+            }
+        }
     }
 
     private fun clearQuestionLock() {
@@ -779,8 +880,16 @@ class FloatingBubbleService : Service() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
             setOnClickListener {
-                dismissedFingerprint = lastQuestionFingerprint
-                BubbleStateBus.hideForNoQuestion()
+                solutionAutoHideJob?.cancel()
+                wrongAlertAutoHideJob?.cancel()
+                val activeQ = lockedQuestionFingerprint.ifBlank { lastQuestionFingerprint }
+                dismissedFingerprint = activeQ
+                if (activeQ.isNotEmpty() && activeQ !in completedQuestionIds) {
+                    // إخفاء الفقاعة فقط مع استمرار المراقبة الخلفية لإجابة المستخدم
+                    BubbleStateBus.hideAndMonitorAnswer(activeQ)
+                } else {
+                    BubbleStateBus.hideForNoQuestion()
+                }
             }
         }
 
@@ -837,7 +946,14 @@ class FloatingBubbleService : Service() {
                             dismissedFingerprint = state.activeQuestionId.ifBlank {
                                 lockedQuestionFingerprint.ifBlank { lastQuestionFingerprint }
                             }
-                            BubbleStateBus.hideForNoQuestion()
+                            solutionAutoHideJob?.cancel()
+                            wrongAlertAutoHideJob?.cancel()
+                            if (dismissedFingerprint.isNotEmpty() && dismissedFingerprint !in completedQuestionIds) {
+                                // إخفاء الفقاعة بعد النسخ مع استمرار المراقبة الخلفية لإجابة المستخدم
+                                BubbleStateBus.hideAndMonitorAnswer(dismissedFingerprint)
+                            } else {
+                                BubbleStateBus.hideForNoQuestion()
+                            }
                         }
                     }
                     true
@@ -882,7 +998,11 @@ class FloatingBubbleService : Service() {
         val close = closeButton ?: return
 
         when (state.displayMode) {
-            BubbleDisplayMode.HIDDEN -> {
+            BubbleDisplayMode.HIDDEN,
+            BubbleDisplayMode.SOLVING -> {
+                // إخفاء كامل للفقاعة أثناء الحل والمراقبة الخلفية واكتمال السؤال
+                solutionAutoHideJob?.cancel()
+                wrongAlertAutoHideJob?.cancel()
                 root.animate().cancel()
                 root.alpha = 1f
                 root.scaleX = 1f
@@ -923,14 +1043,14 @@ class FloatingBubbleService : Service() {
             }
 
             BubbleDisplayMode.QUESTION_DETECTED,
-            BubbleDisplayMode.QUESTION_READING,
-            BubbleDisplayMode.SOLVING -> {
+            BubbleDisplayMode.QUESTION_READING -> {
+                solutionAutoHideJob?.cancel()
+                wrongAlertAutoHideJob?.cancel()
                 val isDark = state.isDarkTheme
                 val bgColor = if (isDark) Color.parseColor("#0A0E1A") else Color.parseColor("#FFFFFF")
                 val strokeColor = when (state.displayMode) {
                     BubbleDisplayMode.QUESTION_DETECTED -> Color.parseColor("#00F0FF")
-                    BubbleDisplayMode.QUESTION_READING -> Color.parseColor("#22C55E")
-                    else -> Color.parseColor("#3B82F6")
+                    else -> Color.parseColor("#22C55E")
                 }
                 val textColor = if (isDark) Color.parseColor("#E2E8F0") else Color.parseColor("#0F172A")
                 val closeBg = if (isDark) Color.parseColor("#172947") else Color.parseColor("#E2E8F0")
@@ -1034,6 +1154,7 @@ class FloatingBubbleService : Service() {
                 }
                 close.setTextColor(closeText)
                 close.visibility = View.VISIBLE
+                scheduleSolutionAutoHide(state.activeQuestionId)
             }
             BubbleDisplayMode.WRONG_ALERT -> {
                 // تنبيه مدمج فقط عند اختيار/كتابة إجابة خاطئة
@@ -1070,6 +1191,7 @@ class FloatingBubbleService : Service() {
                         .setInterpolator(OvershootInterpolator(2.0f))
                         .start()
                 }
+                scheduleWrongAlertAutoHide(state.activeQuestionId)
             }
         }
         lastUpdateTick = state.updateTick
@@ -1128,7 +1250,9 @@ class FloatingBubbleService : Service() {
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
         private const val CAPTURE_FLASH_MS = 250L
-        private const val STAGE_MIN_VISIBLE_MS = 320L
+        private const val STAGE_MIN_VISIBLE_MS = 650L
+        private const val SOLUTION_AUTO_HIDE_MS = 12_000L
+        private const val WRONG_ALERT_AUTO_HIDE_MS = 6_000L
         private const val STABILITY_DEBOUNCE_MS = 220L
         private const val STABILITY_CHECK_STEP_MS = 90L
         private const val SCAN_INTERVAL_IDLE_MS = 220L
@@ -1137,6 +1261,15 @@ class FloatingBubbleService : Service() {
         private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
         private const val FRAME_CAPTURE_THROTTLE_MS = 220L
         private const val MAX_CAPTURE_WIDTH = 960
+
+        internal fun shouldShowWrongAnswerAlert(
+            detectedAttempt: String,
+            lastAlertedAttempt: String
+        ): Boolean {
+            val normalizedAttempt = detectedAttempt.trim()
+            if (normalizedAttempt.isEmpty()) return false
+            return normalizedAttempt != lastAlertedAttempt.trim()
+        }
 
         internal fun shouldCancelActiveQuestion(
             hasProgrammingQuestion: Boolean,

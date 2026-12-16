@@ -2,6 +2,12 @@ package com.example
 
 import com.example.ai.ExtractedQuestion
 import com.example.ai.GeminiTrainingAssistant
+import com.example.ai.ModelRouter
+import com.example.ai.ModelRouterConfig
+import com.example.ai.ModelTier
+import com.example.ai.PipelineMetrics
+import com.example.ai.PipelineTimingSample
+import com.example.ai.QuestionCategory
 import com.example.ai.QuestionDetectionResult
 import com.example.ai.QuickDetectionResult
 import com.example.ai.ScreenScanResult
@@ -10,6 +16,8 @@ import com.example.service.BubbleDisplayMode
 import com.example.service.BubbleStateBus
 import com.example.service.FloatingBubbleService
 import com.example.service.OrderedBubbleAnswer
+import com.example.service.PipelinePhase
+import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -91,8 +99,9 @@ class AssistantRegressionTest {
             listOf("detected:q_js_1", "reading:q_js_1", "solving:q_js_1", "solving_in_progress", "answer:q_js_1"),
             events
         )
-        assertEquals(BubbleDisplayMode.SOLVING, modeDuringSolve)
+        assertEquals(BubbleDisplayMode.HIDDEN, modeDuringSolve)
         assertEquals(BubbleDisplayMode.ANSWER_READY, BubbleStateBus.state.value.displayMode)
+        assertEquals(PipelinePhase.SOLUTION_READY, BubbleStateBus.state.value.pipelinePhase)
         assertEquals("الحل: س1 5", BubbleStateBus.state.value.shortAnswerText)
         assertEquals("5", result?.answers?.first()?.shortText)
     }
@@ -320,9 +329,10 @@ class AssistantRegressionTest {
     @Test
     fun `verifyUserAnswer independently classifies CORRECT WRONG and UNKNOWN`() {
         val assistant = GeminiTrainingAssistant()
-        assertEquals(UserAnswerCheck.CORRECT, assistant.verifyUserAnswer("Alex_9", "Alex_9", UserAnswerCheck.WRONG))
+        assertEquals(UserAnswerCheck.CORRECT, assistant.verifyUserAnswer("Alex_9", "Alex_9", UserAnswerCheck.WRONG, isManualCodeInput = true))
         assertEquals(UserAnswerCheck.CORRECT, assistant.verifyUserAnswer("3.60", "3.6", UserAnswerCheck.WRONG))
-        assertEquals(UserAnswerCheck.WRONG, assistant.verifyUserAnswer("Alex_9", "alex_9", UserAnswerCheck.CORRECT))
+        assertEquals(UserAnswerCheck.WRONG, assistant.verifyUserAnswer("Alex_9", "alex_9", UserAnswerCheck.CORRECT, isManualCodeInput = true))
+        assertEquals(UserAnswerCheck.CORRECT, assistant.verifyUserAnswer("Paris", "  paris ", UserAnswerCheck.WRONG, isManualCodeInput = false))
         assertEquals(UserAnswerCheck.UNKNOWN, assistant.verifyUserAnswer("60", "", UserAnswerCheck.UNKNOWN))
     }
 
@@ -414,7 +424,7 @@ class AssistantRegressionTest {
         )
 
         assertEquals(BubbleDisplayMode.QUESTION_DETECTED, modeDuringRead)
-        assertEquals(BubbleDisplayMode.SOLVING, modeDuringSolve)
+        assertEquals(BubbleDisplayMode.HIDDEN, modeDuringSolve)
         assertEquals(
             listOf(
                 "detected:q_instant_1",
@@ -429,9 +439,9 @@ class AssistantRegressionTest {
         assertEquals("8", result?.answers?.first()?.shortText)
     }
 
-    // 11: جميع المراحل المتتابعة تصل بالترتيب عبر BubbleStateBus.events دون تخطي
+    // 11: جميع المراحل المتتابعة تصل بالترتيب عبر BubbleStateBus.events دون تخطي ومع إخفاء الفقاعة تماماً أثناء الحل
     @Test
-    fun `BubbleStateBus events deliver all four stages in order without skipping during rapid updates`() = runBlocking {
+    fun `BubbleStateBus events enforce exact visibility lifecycle and hide completely while solving`() = runBlocking {
         val collected = async(start = CoroutineStart.UNDISPATCHED) {
             BubbleStateBus.events.take(4).toList()
         }
@@ -446,14 +456,24 @@ class AssistantRegressionTest {
             listOf(
                 BubbleDisplayMode.QUESTION_DETECTED,
                 BubbleDisplayMode.QUESTION_READING,
-                BubbleDisplayMode.SOLVING,
+                BubbleDisplayMode.HIDDEN,
                 BubbleDisplayMode.ANSWER_READY
             ),
             states.map { it.displayMode }
         )
+        assertEquals(
+            listOf(
+                PipelinePhase.DETECTED,
+                PipelinePhase.READING_CONFIRMED,
+                PipelinePhase.SOLVING,
+                PipelinePhase.SOLUTION_READY
+            ),
+            states.map { it.pipelinePhase }
+        )
+        assertEquals(listOf(true, true, false, true), states.map { it.isQuestionVisible })
         assertEquals("تم اكتشاف سؤال برمجة", states[0].shortAnswerText)
         assertEquals("تمت قراءة السؤال بنجاح", states[1].shortAnswerText)
-        assertEquals("جارٍ تحليل السؤال وحله...", states[2].shortAnswerText)
+        assertEquals("", states[2].shortAnswerText)
         assertEquals("الحل: س1 42", states[3].shortAnswerText)
     }
 
@@ -515,5 +535,189 @@ class AssistantRegressionTest {
                 activeQuestionId = "q_active"
             )
         )
+    }
+
+    // 13: الإخفاء بعد عرض الحل يُبقي المراقبة الخلفية نشطة، وتنبيه الخطأ مؤقت بدون تكرار لنفس المحاولة
+    @Test
+    fun `hideAndMonitorAnswer keeps background monitoring active and wrong alert avoids duplicates`() {
+        BubbleStateBus.showQuestionDetected("q_mon_1")
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "42")), "q_mon_1")
+        BubbleStateBus.hideAndMonitorAnswer("q_mon_1")
+
+        val monitoringState = BubbleStateBus.state.value
+        assertEquals(BubbleDisplayMode.HIDDEN, monitoringState.displayMode)
+        assertFalse(monitoringState.isQuestionVisible)
+        assertEquals(PipelinePhase.MONITORING_ANSWER, monitoringState.pipelinePhase)
+        assertEquals("q_mon_1", monitoringState.activeQuestionId)
+        assertEquals("", monitoringState.shortAnswerText)
+
+        // منع تكرار نفس الإجابة الخاطئة والسماح بالإجابة الجديدة فقط
+        assertFalse(FloatingBubbleService.shouldShowWrongAnswerAlert("", ""))
+        assertTrue(FloatingBubbleService.shouldShowWrongAnswerAlert("24", ""))
+        assertFalse(FloatingBubbleService.shouldShowWrongAnswerAlert("24", "24"))
+        assertTrue(FloatingBubbleService.shouldShowWrongAnswerAlert("40", "24"))
+
+        // نص تنبيه الخطأ المؤقت
+        BubbleStateBus.showWrongAnswerAlert(
+            expectedDisplay = "42",
+            copyPayload = "42",
+            isManualInput = false,
+            explanation = "الناتج من جمع 40 + 2",
+            questionId = "q_mon_1"
+        )
+        val alertState = BubbleStateBus.state.value
+        assertEquals(BubbleDisplayMode.WRONG_ALERT, alertState.displayMode)
+        assertTrue(alertState.isQuestionVisible)
+        assertEquals(PipelinePhase.MONITORING_ANSWER, alertState.pipelinePhase)
+        assertEquals("إجابتك غلط، الإجابة الصحيحة هي: 42\nالناتج من جمع 40 + 2", alertState.shortAnswerText)
+
+        // إخفاء تنبيه الخطأ يعيد الحالة للمراقبة الخفية
+        BubbleStateBus.hideAndMonitorAnswer("q_mon_1")
+        assertEquals(BubbleDisplayMode.HIDDEN, BubbleStateBus.state.value.displayMode)
+        assertEquals(PipelinePhase.MONITORING_ANSWER, BubbleStateBus.state.value.pipelinePhase)
+    }
+
+    // 14: الإجابة الصحيحة تُكمل السؤال داخلياً بصمت دون إظهار الفقاعة أو أي رسالة نجاح
+    @Test
+    fun `markQuestionCompleted hides bubble silently with no success message`() {
+        BubbleStateBus.showQuestionDetected("q_done_1")
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "true")), "q_done_1")
+        BubbleStateBus.markQuestionCompleted("q_done_1")
+
+        val doneState = BubbleStateBus.state.value
+        assertEquals(BubbleDisplayMode.HIDDEN, doneState.displayMode)
+        assertFalse(doneState.isQuestionVisible)
+        assertEquals(PipelinePhase.COMPLETED, doneState.pipelinePhase)
+        assertEquals("", doneState.shortAnswerText)
+        assertEquals("", doneState.stageMessage)
+        assertEquals("", doneState.copyPayload)
+    }
+
+    // 15: ModelRouter يختار النماذج المُتحقق منها ويمنع MINIMAL غير المدعوم على hydrogen/argon
+    @Test
+    fun `ModelRouter selects verified models enforces safe thinking levels and routes adaptively`() {
+        val router = ModelRouter()
+        val quick = router.selectForQuickDetection()
+        assertEquals(ModelTier.LIGHTWEIGHT, quick.tier)
+        assertEquals(ModelRouterConfig.MODEL_FLASH_LITE, quick.primary.modelId)
+        assertEquals(ThinkingLevel.MINIMAL, quick.primary.thinkingLevel)
+
+        val extract = router.selectForExtraction()
+        assertEquals(ModelTier.PRIMARY_MULTIMODAL, extract.tier)
+        assertEquals(ModelRouterConfig.MODEL_HYDROGEN, extract.primary.modelId)
+        assertEquals(ThinkingLevel.LOW, extract.primary.thinkingLevel)
+
+        val standard = router.selectForSolving(QuestionCategory.MULTIPLE_CHOICE)
+        assertEquals(ModelTier.PRIMARY_MULTIMODAL, standard.tier)
+        assertEquals(ModelRouterConfig.MODEL_HYDROGEN, standard.primary.modelId)
+        assertFalse(standard.shouldVerify)
+
+        val debug = router.selectForSolving(QuestionCategory.CODE_DEBUGGING)
+        assertEquals(ModelTier.ADVANCED_REASONING, debug.tier)
+        assertTrue(debug.shouldVerify)
+        assertEquals(ThinkingLevel.MEDIUM, debug.primary.thinkingLevel)
+
+        // منع ThinkingLevel.MINIMAL على النماذج التي ترفضه بـ HTTP 400
+        assertEquals(ThinkingLevel.LOW, router.safeThinkingLevel(ModelRouterConfig.MODEL_HYDROGEN, ThinkingLevel.MINIMAL))
+        assertEquals(ThinkingLevel.LOW, router.safeThinkingLevel(ModelRouterConfig.MODEL_ARGON, ThinkingLevel.MINIMAL))
+        assertEquals(ThinkingLevel.MINIMAL, router.safeThinkingLevel(ModelRouterConfig.MODEL_FLASH_LITE, ThinkingLevel.MINIMAL))
+
+        // تفعيل Blaze يوجّه التصعيد إلى gemini-4-argon
+        val blazeRouter = ModelRouter(ModelRouterConfig(enableBlazeReasoningModel = true))
+        val blazeDecision = blazeRouter.selectForSolving(QuestionCategory.MATHEMATICS, isMultiStep = true)
+        assertEquals(ModelRouterConfig.MODEL_ARGON, blazeDecision.primary.modelId)
+        assertTrue(blazeDecision.primary.requiresBlazeBilling)
+
+        // تأكيد أن gemini-4-neon ليس ضمن القائمة المعتمدة
+        assertFalse("gemini-4-neon" in ModelRouterConfig.VERIFIED_FIREBASE_AI_MODELS)
+    }
+
+    // 16: قواعد التصعيد الحتمية لا تعتمد على درجة ثقة عشوائية
+    @Test
+    fun `ModelRouter shouldEscalate uses deterministic signals only`() {
+        val router = ModelRouter()
+        val good = ScreenScanResult(
+            hasProgrammingQuestion = true,
+            isKeyboardOpen = false,
+            isCurrentQuestionAnswered = false,
+            userAnswerCheck = UserAnswerCheck.NONE,
+            detectedUserInput = "",
+            answers = listOf(OrderedBubbleAnswer(1, "42")),
+            questionFingerprint = "q1"
+        )
+        assertFalse(router.shouldEscalate(good, QuestionCategory.MATHEMATICS))
+        assertTrue(router.shouldEscalate(good.copy(hasUncertainInfo = true), QuestionCategory.MATHEMATICS))
+        assertTrue(router.shouldEscalate(good.copy(answers = emptyList()), QuestionCategory.PROGRAMMING))
+        assertFalse(router.shouldEscalate(good.copy(answers = emptyList(), escalated = true), QuestionCategory.PROGRAMMING))
+    }
+
+    // 17: PipelineMetrics يحسب المتوسط والوسيط وp95 بدقة
+    @Test
+    fun `PipelineMetrics calculates average median p95 and counters accurately`() {
+        val metrics = PipelineMetrics()
+        listOf(1000L, 2000L, 3000L, 4000L, 10000L).forEachIndexed { idx, ms ->
+            metrics.recordSample(
+                PipelineTimingSample(
+                    totalDurationMs = ms,
+                    modelUsed = if (idx < 4) ModelRouterConfig.MODEL_HYDROGEN else ModelRouterConfig.MODEL_FLASH_LITE,
+                    usedFallback = idx == 4
+                )
+            )
+        }
+        metrics.recordDuplicateSkip()
+        metrics.recordExtractionFailure()
+        metrics.recordVerificationFailure()
+
+        val snap = metrics.snapshot()
+        assertEquals(5, snap.sampleCount)
+        assertEquals(4000.0, snap.averageMs, 0.01)
+        assertEquals(3000L, snap.medianMs)
+        assertEquals(10000L, snap.p95Ms)
+        assertEquals(4, snap.modelUsage[ModelRouterConfig.MODEL_HYDROGEN])
+        assertEquals(1, snap.fallbackCount)
+        assertEquals(1, snap.duplicateSkips)
+        assertEquals(1, snap.extractionFailures)
+        assertEquals(1, snap.verificationFailures)
+    }
+
+    // 18: استخراج متعدد الفئات وكشف الصورة غير الواضحة دون اختلاق إجابة
+    @Test
+    fun `parseDetectionResponse handles math diagram categories and unreadable questions safely`() {
+        val assistant = GeminiTrainingAssistant()
+        val unreadableJson = """
+            {
+              "hasProgrammingQuestion": true,
+              "isKeyboardOpen": false,
+              "questionId": "q_blurry_math",
+              "primaryCategory": "MATHEMATICS",
+              "needsBetterCapture": true,
+              "questions": [
+                {"number": 1, "questionText": "Solve 2x + ? = 10", "isManualInput": true, "hasDiagramOrTable": true, "isMultiStep": true}
+              ]
+            }
+        """.trimIndent()
+        val unreadable = assistant.parseDetectionResponse(unreadableJson)
+        assertFalse(unreadable.readSucceeded)
+        assertTrue(unreadable.needsBetterCapture)
+        assertEquals(QuestionCategory.MATHEMATICS, unreadable.primaryCategory)
+        assertTrue(unreadable.questions.first().hasDiagramOrTable)
+        assertTrue(unreadable.questions.first().isMultiStep)
+
+        val solveJson = """
+            {
+              "traceCheck": "2x + 4 = 10 => x = 3",
+              "explanation": "بطرح 4 ثم القسمة على 2",
+              "hasUncertainInfo": false,
+              "userAnswerCheck": "WRONG",
+              "detectedUserInput": "5",
+              "isCurrentQuestionAnswered": true,
+              "answers": [{"number": 1, "shortAnswer": "3", "isManualInput": true, "copyValue": "3"}]
+            }
+        """.trimIndent()
+        val solved = assistant.parseScreenScanResponse(solveJson, "q_math_1")
+        assertEquals("بطرح 4 ثم القسمة على 2", solved.explanation)
+        assertFalse(solved.hasUncertainInfo)
+        assertEquals(UserAnswerCheck.WRONG, solved.userAnswerCheck)
+        assertEquals("3", solved.answers.first().shortText)
     }
 }
