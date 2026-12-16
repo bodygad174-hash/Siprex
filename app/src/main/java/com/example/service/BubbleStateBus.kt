@@ -16,13 +16,21 @@ enum class BubbleConnectionStatus {
 }
 
 /**
- * وضع عرض الفقاعة العائمة (خطوتان فقط + إخفاء افتراضي تام).
+ * مراحل دورة الفقاعة العائمة (3 مراحل واضحة + خطأ + تنبيه):
+ * 1) QUESTION_DETECTED -> «تم اكتشاف سؤال برمجة»
+ * 2) QUESTION_READING / SOLVING -> «تمت قراءة السؤال بنجاح» ثم «تمت قراءة السؤال — جارٍ الحل...»
+ * 3) ANSWER_READY -> «الحل: ...»
  */
 enum class BubbleDisplayMode {
-    HIDDEN,        // مخفية تماماً (GONE)
-    CAPTURE_FLASH, // وميض أيقونة الروبوت الدائرية فقط (~0.9 ثانية) عند التقاط سؤال جديد
-    ANSWER,        // كبسولة النتيجة المختصرة فقط (أو نسخ مباشر للإدخال اليدوي)
-    WRONG_ALERT    // تنبيه مدمج فقط عند اختيار أو كتابة إجابة خاطئة
+    HIDDEN,            // مخفية تماماً (GONE)
+    CAPTURE_FLASH,     // متوافق مع النسخ السابقة
+    QUESTION_DETECTED, // المرحلة 1: تم اكتشاف سؤال برمجة
+    QUESTION_READING,  // المرحلة 2: تمت قراءة السؤال بنجاح
+    SOLVING,           // المرحلة 2b: جارٍ تحليل السؤال وحله...
+    ANSWER_READY,      // المرحلة 3: عرض الحل النهائي الكامل
+    ANSWER,            // متوافق مع النسخ السابقة
+    WRONG_ALERT,       // تنبيه مدمج عند اكتشاف إجابة خاطئة
+    ERROR              // رسالة خطأ واضحة دون اختلاق إجابة
 }
 
 /**
@@ -46,6 +54,8 @@ data class BubbleState(
     val isQuestionVisible: Boolean = false,
     val isExpanded: Boolean = true,
     val isDarkTheme: Boolean = true,
+    val activeQuestionId: String = "",
+    val stageMessage: String = "",
     val orderedAnswers: List<OrderedBubbleAnswer> = emptyList(),
     val currentAnswerIndex: Int = 0,
     val shortAnswerText: String = "",
@@ -55,6 +65,7 @@ data class BubbleState(
     val isPreviewVisibleInApp: Boolean = false,
     val connectionStatus: BubbleConnectionStatus = BubbleConnectionStatus.IDLE,
     val lastStatusMessage: String = "جاهز للتشغيل",
+    val lastStageTimingsMs: String = "",
     val framesCapturedCount: Int = 0,
     val sessionDurationHours: Int = 24,
     val sessionEndsAtMillis: Long? = null,
@@ -110,6 +121,8 @@ object BubbleStateBus {
                 isAutoWatchActive = if (!running) false else it.isAutoWatchActive,
                 displayMode = if (!running) BubbleDisplayMode.HIDDEN else it.displayMode,
                 isQuestionVisible = if (!running) false else it.isQuestionVisible,
+                activeQuestionId = if (!running) "" else it.activeQuestionId,
+                stageMessage = if (!running) "" else it.stageMessage,
                 sessionEndsAtMillis = if (!running) null else it.sessionEndsAtMillis
             )
         }
@@ -133,6 +146,10 @@ object BubbleStateBus {
 
     fun setDiagnosticStatus(message: String) {
         _state.update { it.copy(lastStatusMessage = message) }
+    }
+
+    fun setStageTimings(timings: String) {
+        _state.update { it.copy(lastStageTimingsMs = timings) }
     }
 
     fun incrementFramesCaptured() {
@@ -161,96 +178,211 @@ object BubbleStateBus {
     }
 
     /**
-     * الخطوة 1: وميض أيقونة الروبوت الدائرية فقط (~1 ثانية) لتأكيد التقاط سؤال جديد ثم الإخفاء أثناء الحل.
+     * المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل بدء أو انتهاء الحل.
      */
-    fun showCaptureFlash() {
-        _state.update {
-            it.copy(
-                displayMode = BubbleDisplayMode.CAPTURE_FLASH,
+    fun showQuestionDetected(questionId: String) {
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId == questionId &&
+                current.displayMode != BubbleDisplayMode.HIDDEN
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.QUESTION_DETECTED,
                 isQuestionVisible = true,
-                shortAnswerText = "",
+                activeQuestionId = questionId,
+                stageMessage = "تم اكتشاف سؤال برمجة",
+                shortAnswerText = "تم اكتشاف سؤال برمجة",
                 shortAnswerCode = null,
+                orderedAnswers = emptyList(),
                 isManualInputMode = false,
                 copyPayload = "",
                 connectionStatus = BubbleConnectionStatus.SYNCING,
-                updateTick = it.updateTick + 1
+                lastStatusMessage = "تم اكتشاف سؤال برمجة",
+                updateTick = current.updateTick + 1
             )
         }
     }
 
     /**
-     * الخطوة 2: عرض النتيجة النهائية المختصرة فقط (اختيار/أسئلة متجاورة أو زر نسخ للإدخال اليدوي).
+     * المرحلة 2: تأكيد حقيقي بنجاح قراءة نص السؤال واستخراجه قبل الحل.
      */
-    fun showOrderedAnswers(answers: List<OrderedBubbleAnswer>) {
+    fun showQuestionReadingSucceeded(questionId: String) {
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.QUESTION_READING,
+                isQuestionVisible = true,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = "تمت قراءة السؤال بنجاح",
+                shortAnswerText = "تمت قراءة السؤال بنجاح",
+                connectionStatus = BubbleConnectionStatus.SYNCING,
+                lastStatusMessage = "تمت قراءة السؤال بنجاح",
+                updateTick = current.updateTick + 1
+            )
+        }
+    }
+
+    /**
+     * المرحلة 2b: إظهار حالة التحليل والحل بعد نجاح قراءة السؤال.
+     */
+    fun showSolving(questionId: String) {
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.SOLVING,
+                isQuestionVisible = true,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = "تمت قراءة السؤال — جارٍ الحل...",
+                shortAnswerText = "تمت قراءة السؤال — جارٍ الحل...",
+                connectionStatus = BubbleConnectionStatus.SYNCING,
+                lastStatusMessage = "جارٍ تحليل السؤال وحله...",
+                updateTick = current.updateTick + 1
+            )
+        }
+    }
+
+    /**
+     * متوافقة مع الاستدعاءات السابقة — تُظهر مرحلة اكتشاف السؤال فوراً.
+     */
+    fun showCaptureFlash() {
+        showQuestionDetected("")
+    }
+
+    /**
+     * المرحلة 3: عرض الحل النهائي الكامل بدون اقتطاع مع الحفاظ على ترتيب الأسئلة والنسخ الكامل.
+     */
+    fun showOrderedAnswers(
+        answers: List<OrderedBubbleAnswer>,
+        questionId: String = ""
+    ) {
         if (answers.isEmpty()) {
-            hideForNoQuestion()
+            showError("لم يتم استخراج إجابة مؤكدة", questionId)
             return
         }
 
-        val first = answers.first()
-        val hasManualInput = answers.any { it.isManualInput || !it.codeSnippet.isNullOrBlank() }
+        val sortedAnswers = answers.sortedBy { it.number }
+        val first = sortedAnswers.first()
+        val hasManualInput = sortedAnswers.any { it.isManualInput || !it.codeSnippet.isNullOrBlank() }
 
-        val conciseDisplay: String
+        val formattedBody: String
         val payloadToCopy: String
         val manualMode: Boolean
 
-        if (answers.size > 1) {
-            // عرض جميع الأسئلة بدون حد أقصى (4) أو اقتطاع، بصيغة موحّدة ونظيفة: "س1 24 | س2 4"
-            val formattedItems = answers.map { ans ->
-                val raw = if (ans.isManualInput || !ans.codeSnippet.isNullOrBlank()) {
+        if (sortedAnswers.size > 1) {
+            val formattedItems = sortedAnswers.map { ans ->
+                val isCodeOrManual = ans.isManualInput || !ans.codeSnippet.isNullOrBlank()
+                val raw = if (isCodeOrManual) {
                     ans.copyValue?.takeIf { it.isNotBlank() }
                         ?: ans.codeSnippet?.takeIf { it.isNotBlank() }
                         ?: ans.shortText
                 } else {
                     ans.shortText
                 }
-                val clean = sanitizeAnswerValue(raw)
+                val clean = sanitizeAnswerValue(raw, preserveNewlines = isCodeOrManual)
                 "س${ans.number} $clean"
             }
-            conciseDisplay = formattedItems.joinToString(" | ")
-            payloadToCopy = conciseDisplay
+            formattedBody = formattedItems.joinToString(" | ")
+            payloadToCopy = formattedBody
             manualMode = hasManualInput
         } else if (hasManualInput) {
             val rawCopy = first.copyValue?.takeIf { it.isNotBlank() }
                 ?: first.codeSnippet?.takeIf { it.isNotBlank() }
                 ?: first.shortText
-            val cleanValue = sanitizeAnswerValue(rawCopy)
-            conciseDisplay = "س${first.number} $cleanValue"
+            val cleanValue = sanitizeAnswerValue(rawCopy, preserveNewlines = true)
+            formattedBody = "س${first.number} $cleanValue"
             payloadToCopy = cleanValue
             manualMode = true
         } else {
-            val cleanValue = sanitizeAnswerValue(first.shortText)
-            conciseDisplay = "س${first.number} $cleanValue"
+            val cleanValue = sanitizeAnswerValue(first.shortText, preserveNewlines = false)
+            formattedBody = "س${first.number} $cleanValue"
             payloadToCopy = cleanValue
             manualMode = false
         }
 
-        _state.update {
-            it.copy(
-                displayMode = BubbleDisplayMode.ANSWER,
+        val displayWithLabel = "الحل: $formattedBody"
+
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.ANSWER_READY,
                 isQuestionVisible = true,
                 isExpanded = true,
-                orderedAnswers = answers,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = "الحل جاهز",
+                orderedAnswers = sortedAnswers,
                 currentAnswerIndex = 0,
-                shortAnswerText = conciseDisplay,
+                shortAnswerText = displayWithLabel,
                 shortAnswerCode = null,
                 isManualInputMode = manualMode,
                 copyPayload = payloadToCopy,
                 connectionStatus = BubbleConnectionStatus.READY,
-                updateTick = it.updateTick + 1
+                lastStatusMessage = "جاهز (${sortedAnswers.size} سؤال)",
+                updateTick = current.updateTick + 1
+            )
+        }
+    }
+
+    /**
+     * حالة خطأ واضحة ومحددة دون اختلاق إجابة فارغة أو وهمية.
+     */
+    fun showError(message: String, questionId: String = "") {
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.ERROR,
+                isQuestionVisible = true,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = message,
+                shortAnswerText = message,
+                shortAnswerCode = null,
+                orderedAnswers = emptyList(),
+                isManualInputMode = false,
+                copyPayload = "",
+                connectionStatus = BubbleConnectionStatus.IDLE,
+                lastStatusMessage = message,
+                updateTick = current.updateTick + 1
             )
         }
     }
 
     /**
      * تنظيف القيمة الفعلية للإجابة مع إزالة بادئات الاختيارات الواضحة فقط (مثل "3 • 60" أو "3. 60" أو "الاختيار 3 (60)")
-     * مع الحفاظ الكامل على الأعداد العشرية (مثل "3.60") والطول الكامل وحالة الأحرف والرموز الأصلية.
+     * مع الحفاظ الكامل على الأعداد العشرية (مثل "3.60" و"0.25") والطول الكامل وفواصل أسطر الكود عند تفعيل preserveNewlines.
      */
-    internal fun sanitizeAnswerValue(raw: String): String {
-        var value = raw
-            .replace("\n", " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+    internal fun sanitizeAnswerValue(raw: String, preserveNewlines: Boolean = false): String {
+        var value = if (preserveNewlines) {
+            raw.replace("\r\n", "\n")
+                .replace("\r", "\n")
+                .lines()
+                .joinToString("\n") { it.trimEnd() }
+                .trim()
+        } else {
+            raw.replace("\n", " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
 
         // إزالة بادئة رقم السؤال مثل "س1:" أو "Q1:" إن أُعيدت بالغلط
         value = value.replace(Regex("^(?:س|Q)\\s*\\d+\\s*[:\\-•.]\\s*", RegexOption.IGNORE_CASE), "")
@@ -264,12 +396,12 @@ object BubbleStateBus {
         )
 
         // إزالة رقم اختيار متبوع بفاصل صريح فقط مثل "3 • 60" أو "3. 60" أو "3) 60" أو "3 - 60" أو "B • true"
-        // (مع عدم المساس بالأعداد العشرية الحقيقية مثل "3.60" أو "1.25")
+        // (مع عدم المساس بالأعداد العشرية الحقيقية مثل "3.60" أو "1.25" أو "0.25")
         value = value.replace(Regex("^[1-9A-Da-d]\\s*[•\\-:)\\]]\\s*"), "")
         value = value.replace(Regex("^[1-9A-Da-d]\\.\\s+"), "")
 
-        // إزالة أقواس خارجية متبقية فقط إن كانت تحيط بكل القيمة
-        if (value.startsWith("(") && value.endsWith(")") && value.length > 2) {
+        // إزالة أقواس خارجية متبقية فقط إن كانت تحيط بكل القيمة ولا تحتوي على عدة أسطر كود
+        if (!value.contains("\n") && value.startsWith("(") && value.endsWith(")") && value.length > 2) {
             value = value.substring(1, value.length - 1).trim()
         }
 
@@ -277,10 +409,10 @@ object BubbleStateBus {
     }
 
     /**
-     * تنبيه مدمج فقط عند اكتشاف إجابة خاطئة من الطالب قبل الضغط على تأكيد/إرسال.
+     * تنبيه مدمج عند اكتشاف إجابة خاطئة من الطالب قبل الضغط على تأكيد/إرسال.
      */
     fun showWrongAnswerAlert(expectedDisplay: String, copyPayload: String, isManualInput: Boolean) {
-        val compact = sanitizeAnswerValue(expectedDisplay)
+        val compact = sanitizeAnswerValue(expectedDisplay, preserveNewlines = isManualInput)
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.WRONG_ALERT,
@@ -304,13 +436,15 @@ object BubbleStateBus {
     }
 
     /**
-     * إخفاء الفقاعة تماماً (GONE) عند عدم وجود سؤال أو أثناء الحل أو بعد النسخ.
+     * إخفاء الفقاعة تماماً (GONE) عند الإغلاق أو عدم وجود سؤال نشط.
      */
     fun hideForNoQuestion() {
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.HIDDEN,
                 isQuestionVisible = false,
+                activeQuestionId = "",
+                stageMessage = "",
                 orderedAnswers = emptyList(),
                 currentAnswerIndex = 0,
                 shortAnswerCode = null,

@@ -40,6 +40,7 @@ import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -48,6 +49,7 @@ import androidx.core.content.res.ResourcesCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.ai.GeminiTrainingAssistant
+import com.example.ai.QuestionDetectionResult
 import com.example.ai.UserAnswerCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +113,10 @@ class FloatingBubbleService : Service() {
     private var pendingFrameStableSinceMs: Long = 0L
     private var lastUpdateTick: Int = -1
     private var keyboardPaused: Boolean = false
+    private var activePipelineJob: Job? = null
+    private var pipelineGeneration: Long = 0L
+    private var cachedDetectionHash: Long = 0L
+    private var cachedDetection: QuestionDetectionResult? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -384,115 +390,148 @@ class FloatingBubbleService : Service() {
                     }
 
                     var nextDelayMs = SCAN_INTERVAL_IDLE_MS
-                    try {
-                        val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty()
+                    val generation = ++pipelineGeneration
+                    activePipelineJob?.cancel()
+                    val pipelineJob = serviceScope.launch {
+                        val captureAgeMs = (System.currentTimeMillis() - lastFrameCapturedAtMs).coerceAtLeast(0L)
+                        var detectMs = 0L
+                        var solveMs = 0L
+                        val stageStartMs = System.currentTimeMillis()
+                        try {
+                            val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty()
+                            val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
 
-                        // إبقاء الفقاعة مخفية تماماً أثناء الفحص العادي لمنع القفز والظهور/الاختفاء المتكرر على الشاشة
-                        BubbleStateBus.setSyncing()
-                        BubbleStateBus.setDiagnosticStatus(
-                            if (isLockedOnQuestion) "جارٍ التحقق الصامت..." else "جارٍ الفحص..."
-                        )
+                            val solved = geminiSolver.runTwoStagePipeline(
+                                detectFn = {
+                                    // إعادة استخدام قراءة السؤال لنفس الإطار بدلاً من إعادة إرسال الصورة
+                                    val cached = cachedDetection
+                                    if (cached != null && cachedDetectionHash == currentHash && cached.readSucceeded) {
+                                        cached.copy(detectDurationMs = 0L)
+                                    } else {
+                                        val fresh = geminiSolver.detectAndReadQuestion(bitmapCopy)
+                                        if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
+                                            cachedDetectionHash = currentHash
+                                            cachedDetection = fresh
+                                        }
+                                        fresh
+                                    }
+                                },
+                                solveFn = { detection ->
+                                    geminiSolver.solveExtractedQuestions(
+                                        detection = detection,
+                                        activeQuestionHint = activeHint
+                                    )
+                                },
+                                onDetected = { qId ->
+                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                        // المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل بدء الحل
+                                        BubbleStateBus.showQuestionDetected(qId)
+                                    }
+                                },
+                                onReadingSucceeded = { qId ->
+                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                        // المرحلة 2: تأكيد حقيقي بنجاح قراءة نص السؤال
+                                        BubbleStateBus.showQuestionReadingSucceeded(qId)
+                                    }
+                                },
+                                onSolving = { qId ->
+                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                        // المرحلة 2b: جارٍ تحليل السؤال وحله
+                                        BubbleStateBus.showSolving(qId)
+                                    }
+                                },
+                                onAnswerReady = { qId, result ->
+                                    if (generation != pipelineGeneration) return@runTwoStagePipeline
+                                    solveMs = result.analysisDurationMs
+                                    val displayStartMs = System.currentTimeMillis()
+                                    if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
+                                        BubbleStateBus.hideForNoQuestion()
+                                    } else if (isLockedOnQuestion && qId == lockedQuestionFingerprint && result.userAnswerCheck == UserAnswerCheck.WRONG) {
+                                        val attemptKey = result.detectedUserInput.ifBlank { "wrong_attempt" }
+                                        if (attemptKey != lockedWrongAttemptKey) {
+                                            lockedWrongAttemptKey = attemptKey
+                                            BubbleStateBus.showWrongAnswerAlert(
+                                                expectedDisplay = lockedExpectedDisplay,
+                                                copyPayload = lockedCopyPayload,
+                                                isManualInput = lockedIsManualInput
+                                            )
+                                        }
+                                    } else {
+                                        lockAndShowAnswer(qId, result.answers)
+                                    }
+                                    val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
+                                    detectMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
+                                    val totalMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
+                                    val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms"
+                                    BubbleStateBus.setStageTimings(timingText)
+                                    Log.d(TAG, "Pipeline timings: $timingText")
+                                },
+                                onError = { qId, message ->
+                                    if (generation == pipelineGeneration) {
+                                        BubbleStateBus.showError(message, qId)
+                                    }
+                                },
+                                isCurrent = { generation == pipelineGeneration && isActive }
+                            )
 
-                        val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
-                        val result = geminiSolver.analyzeScreen(bitmapCopy, activeQuestionHint = activeHint)
-                        consecutiveErrors = 0
-                        lastAnalyzedFrameHash = currentHash
+                            if (generation != pipelineGeneration) {
+                                return@launch
+                            }
 
-                        // حارس لوحة المفاتيح: إخفاء الفقاعة فوراً وإيقاف الإزعاج أثناء الكتابة
-                        if (result.isKeyboardOpen) {
-                            keyboardPaused = true
-                            BubbleStateBus.hideForNoQuestion()
-                            BubbleStateBus.setDiagnosticStatus("متوقف مؤقتاً أثناء الكتابة")
-                            delay(SCAN_INTERVAL_KEYBOARD_MS)
-                            continue
-                        }
-                        keyboardPaused = false
+                            consecutiveErrors = 0
+                            lastAnalyzedFrameHash = currentHash
 
-                        // بصمة ثابتة مستندة للإجابات المرتبة نفسها لمنع إعادة الوميض العشوائي على الأسئلة المتجاورة
-                        val fp = if (result.answers.isNotEmpty()) {
-                            result.answers.joinToString("|") { "q${it.number}:${it.shortText.trim().lowercase()}" }
-                        } else {
-                            result.questionFingerprint.trim().lowercase()
-                        }
-
-                        if (isLockedOnQuestion) {
-                            when {
-                                result.userAnswerCheck == UserAnswerCheck.UNKNOWN -> {
-                                    // نتيجة غير مؤكدة — لا نخفي السؤال ولا نعتبره صحيحاً بالخطأ
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                                }
-                                !result.hasProgrammingQuestion && result.answers.isEmpty() && result.userAnswerCheck == UserAnswerCheck.NONE -> {
+                            if (solved == null) {
+                                // لا يوجد سؤال برمجة في هذه الشاشة
+                                if (BubbleStateBus.state.value.displayMode != BubbleDisplayMode.ERROR) {
                                     clearQuestionLock()
-                                    BubbleStateBus.hideForNoQuestion()
                                     BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
                                 }
-                                result.userAnswerCheck == UserAnswerCheck.CORRECT -> {
-                                    lockedWrongAttemptKey = ""
-                                    dismissedFingerprint = lockedQuestionFingerprint
-                                    BubbleStateBus.hideForNoQuestion()
-                                    BubbleStateBus.setDiagnosticStatus("إجابة صحيحة — مخفي")
-                                }
-                                result.userAnswerCheck == UserAnswerCheck.WRONG -> {
-                                    val attemptKey = result.detectedUserInput.ifBlank { "wrong_attempt" }
-                                    if (attemptKey != lockedWrongAttemptKey) {
-                                        lockedWrongAttemptKey = attemptKey
-                                        BubbleStateBus.showWrongAnswerAlert(
-                                            expectedDisplay = lockedExpectedDisplay,
-                                            copyPayload = lockedCopyPayload,
-                                            isManualInput = lockedIsManualInput
-                                        )
-                                        BubbleStateBus.setDiagnosticStatus("تنبيه: تحقق من الإجابة")
-                                    }
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                                }
-                                result.answers.size > lockedAnswerCount -> {
-                                    // اكتمل رصد سؤالين متجاورين بعد قراءة جزئية — التحديث بهدوء بدون وميض مزعج
-                                    lockAndShowAnswer(fp, result.answers)
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                                }
-                                fp.isNotBlank() && fp != lockedQuestionFingerprint && result.answers.isNotEmpty() && fp != dismissedFingerprint -> {
-                                    // سؤال جديد (سواء سؤال واحد أو سؤالان) — عرض الإجابة الجديدة فوراً
-                                    lockAndShowAnswer(fp, result.answers)
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                                }
-                                else -> {
-                                    // نفس السؤال أو الأسئلة المتجاورة — ثبات تام بدون إعادة وميض
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                                }
+                                return@launch
                             }
-                        } else if (result.hasProgrammingQuestion && result.answers.isNotEmpty()) {
-                            if (fp != dismissedFingerprint) {
-                                lockAndShowAnswer(fp, result.answers)
-                                nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                            } else {
+
+                            if (solved.isKeyboardOpen) {
+                                keyboardPaused = true
                                 BubbleStateBus.hideForNoQuestion()
+                                BubbleStateBus.setDiagnosticStatus("متوقف مؤقتاً أثناء الكتابة")
+                                nextDelayMs = SCAN_INTERVAL_KEYBOARD_MS
+                                return@launch
                             }
-                        } else {
-                            clearQuestionLock()
-                            BubbleStateBus.hideForNoQuestion()
-                            BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
+                            keyboardPaused = false
+                            nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                        } catch (e: TimeoutCancellationException) {
+                            if (generation != pipelineGeneration) return@launch
+                            Log.w(TAG, "Two-stage pipeline timed out — exponentially backing off", e)
+                            consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                            lastAnalyzedFrameHash = 0L
+                            pendingFrameHash = 0L
+                            BubbleStateBus.showError("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
+                            nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (generation != pipelineGeneration) return@launch
+                            val isTransient = geminiSolver.isTransientAiFailure(e) ||
+                                e is java.io.IOException
+                            if (isTransient) {
+                                Log.w(TAG, "Two-stage pipeline transient error — backing off", e)
+                                consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                                lastAnalyzedFrameHash = 0L
+                                pendingFrameHash = 0L
+                                BubbleStateBus.showError("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                            } else {
+                                Log.e(TAG, "Two-stage pipeline non-transient error — pausing retries for this frame", e)
+                                lastAnalyzedFrameHash = currentHash
+                                BubbleStateBus.showError("تعذّر التحقق من الاتصال أو الصلاحية")
+                                nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                            }
+                        } finally {
+                            bitmapCopy.recycle()
                         }
-                    } catch (e: TimeoutCancellationException) {
-                        Log.w(TAG, "Screen analysis timed out — exponentially backing off", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
-                        lastAnalyzedFrameHash = 0L
-                        pendingFrameHash = 0L
-                        BubbleStateBus.hideForNoQuestion()
-                        BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
-                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Screen analysis transient error — exponentially backing off", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
-                        lastAnalyzedFrameHash = 0L
-                        pendingFrameHash = 0L
-                        BubbleStateBus.hideForNoQuestion()
-                        BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
-                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
-                    } finally {
-                        bitmapCopy.recycle()
                     }
+                    activePipelineJob = pipelineJob
+                    pipelineJob.join()
                     delay(nextDelayMs)
                 }
             }
@@ -566,13 +605,16 @@ class FloatingBubbleService : Service() {
         BubbleStateBus.hideForNoQuestion()
     }
 
-    private fun lockAndShowAnswer(fingerprint: String, answers: List<OrderedBubbleAnswer>) {
-        BubbleStateBus.showOrderedAnswers(answers)
+    private fun lockAndShowAnswer(questionId: String, answers: List<OrderedBubbleAnswer>) {
+        BubbleStateBus.showOrderedAnswers(answers, questionId)
         val shownState = BubbleStateBus.state.value
-        lockedQuestionFingerprint = fingerprint
-        lastQuestionFingerprint = fingerprint
+        lockedQuestionFingerprint = questionId
+        lastQuestionFingerprint = questionId
         lockedAnswerCount = answers.size
-        lockedExpectedDisplay = shownState.shortAnswerText.removePrefix("نسخ: ").trim()
+        lockedExpectedDisplay = shownState.shortAnswerText
+            .removePrefix("الحل: ")
+            .removePrefix("نسخ: ")
+            .trim()
         lockedCopyPayload = shownState.copyPayload
         lockedIsManualInput = shownState.isManualInputMode
         lockedWrongAttemptKey = ""
@@ -588,6 +630,8 @@ class FloatingBubbleService : Service() {
         lockedCopyPayload = ""
         lockedIsManualInput = false
         lockedWrongAttemptKey = ""
+        cachedDetectionHash = 0L
+        cachedDetection = null
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -641,12 +685,18 @@ class FloatingBubbleService : Service() {
         val pillText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(cairoTypeface, Typeface.BOLD)
-            maxLines = 6
             ellipsize = null
-            maxWidth = dp(260)
             includeFontPadding = false
             setTextColor(Color.WHITE)
             visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val pillScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -654,6 +704,7 @@ class FloatingBubbleService : Service() {
                 marginStart = dp(8)
                 marginEnd = dp(8)
             }
+            addView(pillText)
         }
 
         val close = TextView(this).apply {
@@ -671,7 +722,7 @@ class FloatingBubbleService : Service() {
         }
 
         root.addView(iconContainer)
-        root.addView(pillText)
+        root.addView(pillScroll)
         root.addView(close)
 
         var initialX = 0
@@ -712,14 +763,17 @@ class FloatingBubbleService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (!isDragging) {
                         val state = BubbleStateBus.state.value
-                        val isActionable = state.displayMode == BubbleDisplayMode.ANSWER ||
+                        val isActionable = state.displayMode == BubbleDisplayMode.ANSWER_READY ||
+                            state.displayMode == BubbleDisplayMode.ANSWER ||
                             state.displayMode == BubbleDisplayMode.WRONG_ALERT
                         if (isActionable && state.copyPayload.isNotBlank()) {
-                            // نسخ مباشر وإخفاء فوري للفقاعة لترك الكيبورد وحقل الإدخال مكشوفين تماماً
+                            // نسخ الإجابة كاملة وإخفاء الفقاعة عند اختيار المستخدم
                             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("tofas_answer", state.copyPayload))
-                            Toast.makeText(this@FloatingBubbleService, "تم النسخ", Toast.LENGTH_SHORT).show()
-                            dismissedFingerprint = lockedQuestionFingerprint.ifBlank { lastQuestionFingerprint }
+                            Toast.makeText(this@FloatingBubbleService, "تم نسخ الإجابة كاملة", Toast.LENGTH_SHORT).show()
+                            dismissedFingerprint = state.activeQuestionId.ifBlank {
+                                lockedQuestionFingerprint.ifBlank { lastQuestionFingerprint }
+                            }
                             BubbleStateBus.hideForNoQuestion()
                         }
                     }
@@ -800,8 +854,78 @@ class FloatingBubbleService : Service() {
                     .start()
             }
 
+            BubbleDisplayMode.QUESTION_DETECTED,
+            BubbleDisplayMode.QUESTION_READING,
+            BubbleDisplayMode.SOLVING -> {
+                val isDark = state.isDarkTheme
+                val bgColor = if (isDark) Color.parseColor("#0A0E1A") else Color.parseColor("#FFFFFF")
+                val strokeColor = when (state.displayMode) {
+                    BubbleDisplayMode.QUESTION_DETECTED -> Color.parseColor("#00F0FF")
+                    BubbleDisplayMode.QUESTION_READING -> Color.parseColor("#22C55E")
+                    else -> Color.parseColor("#3B82F6")
+                }
+                val textColor = if (isDark) Color.parseColor("#E2E8F0") else Color.parseColor("#0F172A")
+                val closeBg = if (isDark) Color.parseColor("#172947") else Color.parseColor("#E2E8F0")
+                val closeText = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+
+                root.animate().cancel()
+                root.alpha = 1f
+                root.scaleX = 1f
+                root.scaleY = 1f
+                root.visibility = View.VISIBLE
+                root.setPadding(dp(10), dp(6), dp(8), dp(6))
+                root.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(99).toFloat()
+                    setColor(bgColor)
+                    setStroke(dp(2), strokeColor)
+                }
+                iconBox.layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+                icon.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+
+                pillText.text = state.shortAnswerText.ifBlank { state.stageMessage }
+                pillText.setTextColor(textColor)
+                pillText.visibility = View.VISIBLE
+
+                close.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(closeBg)
+                }
+                close.setTextColor(closeText)
+                close.visibility = View.VISIBLE
+            }
+
+            BubbleDisplayMode.ERROR -> {
+                root.animate().cancel()
+                root.alpha = 1f
+                root.scaleX = 1f
+                root.scaleY = 1f
+                root.visibility = View.VISIBLE
+                root.setPadding(dp(10), dp(6), dp(8), dp(6))
+                root.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(18).toFloat()
+                    setColor(Color.parseColor("#2A1A0E"))
+                    setStroke(dp(2), Color.parseColor("#F59E0B"))
+                }
+                iconBox.layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                icon.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+
+                pillText.text = state.shortAnswerText.ifBlank { "تعذّر قراءة السؤال" }
+                pillText.setTextColor(Color.parseColor("#FDE68A"))
+                pillText.visibility = View.VISIBLE
+
+                close.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#4A2F18"))
+                }
+                close.setTextColor(Color.parseColor("#FCD34D"))
+                close.visibility = View.VISIBLE
+            }
+
+            BubbleDisplayMode.ANSWER_READY,
             BubbleDisplayMode.ANSWER -> {
-                // إظهار هادئ وثابت لشارة النتيجة المختصرة مع تخصيص الألوان حسب المظهر الداكن/الفاتح
+                // عرض الحل الكامل بدون اقتطاع أو maxLines مع تخصيص الألوان حسب المظهر الداكن/الفاتح
                 val isDark = state.isDarkTheme
                 val bgColor = if (isDark) Color.parseColor("#0A0E1A") else Color.parseColor("#FFFFFF")
                 val strokeColor = when {
@@ -822,10 +946,10 @@ class FloatingBubbleService : Service() {
                 root.scaleX = 1f
                 root.scaleY = 1f
                 root.visibility = View.VISIBLE
-                root.setPadding(dp(8), dp(5), dp(6), dp(5))
+                root.setPadding(dp(10), dp(6), dp(8), dp(6))
                 root.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(if (state.shortAnswerText.length > 26) 18 else 99).toFloat()
+                    cornerRadius = dp(if (state.shortAnswerText.length > 26 || state.shortAnswerText.contains("\n")) 18 else 99).toFloat()
                     setColor(bgColor)
                     setStroke(dp(2), strokeColor)
                 }
@@ -935,15 +1059,15 @@ class FloatingBubbleService : Service() {
         private const val CHANNEL_ID = "tofas_bubble_watcher_channel"
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
-        private const val CAPTURE_FLASH_MS = 300L
-        private const val STABILITY_DEBOUNCE_MS = 500L
-        private const val STABILITY_CHECK_STEP_MS = 200L
-        private const val SCAN_INTERVAL_IDLE_MS = 600L
-        private const val SCAN_INTERVAL_SHOWN_MS = 1_500L
-        private const val SCAN_INTERVAL_UNCHANGED_MS = 450L
-        private const val SCAN_INTERVAL_KEYBOARD_MS = 800L
-        private const val FRAME_CAPTURE_THROTTLE_MS = 500L
-        private const val MAX_CAPTURE_WIDTH = 1080
+        private const val CAPTURE_FLASH_MS = 250L
+        private const val STABILITY_DEBOUNCE_MS = 220L
+        private const val STABILITY_CHECK_STEP_MS = 90L
+        private const val SCAN_INTERVAL_IDLE_MS = 220L
+        private const val SCAN_INTERVAL_SHOWN_MS = 900L
+        private const val SCAN_INTERVAL_UNCHANGED_MS = 180L
+        private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
+        private const val FRAME_CAPTURE_THROTTLE_MS = 220L
+        private const val MAX_CAPTURE_WIDTH = 960
 
         internal fun computeExponentialBackoffMs(
             attempt: Int,

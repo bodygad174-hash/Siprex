@@ -24,8 +24,10 @@ import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "GeminiVisionSolver"
-private const val PRIMARY_TIMEOUT_MS = 45_000L
-private const val FALLBACK_TIMEOUT_MS = 45_000L
+private const val DETECT_PRIMARY_TIMEOUT_MS = 10_000L
+private const val DETECT_FALLBACK_TIMEOUT_MS = 14_000L
+private const val SOLVE_PRIMARY_TIMEOUT_MS = 16_000L
+private const val SOLVE_FALLBACK_TIMEOUT_MS = 22_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -48,6 +50,22 @@ enum class UserAnswerCheck {
     UNKNOWN
 }
 
+data class ExtractedQuestion(
+    val number: Int,
+    val questionText: String,
+    val isManualInput: Boolean = false
+)
+
+data class QuestionDetectionResult(
+    val hasProgrammingQuestion: Boolean,
+    val readSucceeded: Boolean,
+    val isKeyboardOpen: Boolean,
+    val questionId: String,
+    val questions: List<ExtractedQuestion>,
+    val detectDurationMs: Long = 0L,
+    val errorMessage: String? = null
+)
+
 data class ScreenScanResult(
     val hasProgrammingQuestion: Boolean,
     val isKeyboardOpen: Boolean,
@@ -55,29 +73,55 @@ data class ScreenScanResult(
     val userAnswerCheck: UserAnswerCheck,
     val detectedUserInput: String,
     val answers: List<OrderedBubbleAnswer>,
-    val questionFingerprint: String
+    val questionFingerprint: String,
+    val analysisDurationMs: Long = 0L,
+    val timeToFirstTokenMs: Long = 0L
 )
 
 /**
- * محلل الشاشة متعدد الوسائط (Vision) عبر Firebase AI Logic (Gemini):
- * - يكتشف لوحة المفاتيح (IME) لتجنب التداخل أو القراءة أثناء الكتابة.
- * - يتحقق من إجابة الطالب (صحيحة = صمت تام وإخفاء، خاطئة = تنبيه مدمج بالإجابة الصحيحة).
+ * محلل الشاشة على مرحلتين عبر Firebase AI Logic (Gemini):
+ * 1) Detect & Read: اكتشاف وجود سؤال برمجة واستخراج نصه بسرعة دون إرسال حسابات الحل الثقيلة.
+ * 2) Solve: استقبال النص المستخرج فقط (بدون إعادة إرسال الصورة) وحله بدقة مع قياس زمن كل مرحلة.
  */
 class GeminiTrainingAssistant {
 
-    private val screenSchema = Schema.obj(
+    // ---------- المرحلة 1: Detect & Read ----------
+    private val detectSchema = Schema.obj(
         properties = mapOf(
             "hasProgrammingQuestion" to Schema.boolean(
-                description = "true فقط إذا كان هناك سؤال برمجي كامل وواضح ومقروء بالكامل على الشاشة (وليس مقطوعاً أثناء التمرير)."
+                description = "true فقط إذا كان هناك سؤال برمجة واضح ومكتمل على الشاشة (كود، متغيرات، شروط، حلقات، دوال، مصفوفات، HTML، CSS أو JS)، وليس مجرد نص عام."
             ),
             "isKeyboardOpen" to Schema.boolean(
-                description = "true إذا كانت لوحة المفاتيح على الشاشة (soft keyboard / IME) مفتوحة حالياً."
+                description = "true إذا كانت لوحة المفاتيح على الشاشة مفتوحة حالياً."
             ),
+            "questionId" to Schema.string(
+                description = "معرّف نصي قصير وثابت للسؤال البرمجي الظاهر حالياً (مثل q_js_slice_alex أو q1_q2_array)."
+            ),
+            "questions" to Schema.array(
+                description = "جميع أسئلة البرمجة الظاهرة كاملة ومرتبة من 1 إلى N مع نص الكود والاختيارات/حقل الإدخال.",
+                items = Schema.obj(
+                    properties = mapOf(
+                        "number" to Schema.integer(description = "رقم السؤال على الشاشة (1، 2، 3...)."),
+                        "questionText" to Schema.string(
+                            description = "نص السؤال البرمجي كاملاً مع الكود والاختيارات أو وصف الإدخال اليدوي، دون حل أو تخمين."
+                        ),
+                        "isManualInput" to Schema.boolean(
+                            description = "true فقط إذا كان السؤال يتطلب كتابة نص أو كود داخل حقل إدخال."
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+    // ---------- المرحلة 2: Solve (نص فقط بدون صورة) ----------
+    private val solveSchema = Schema.obj(
+        properties = mapOf(
             "traceCheck" to Schema.string(
-                description = "تحقق داخلي دقيق (لا يُعرض): تتبّع كل سطر ومتغير وحلقة ودالة slice/substring/push/pop وحالة الأحرف وكل عملية حسابية أو منطقية خطوة بخطوة ثم ادمج النتيجة النهائية كاملة بدون اختصار (مثال: \"Alex\" + \"_\" + (15-6) = \"Alex_9\")."
+                description = "تتبّع داخلي دقيق (لا يُعرض): احسب كل جزء في الكود/التعبير بالترتيب — المتغيرات، slice (0-based)، النصوص الحرفية، العمليات الحسابية/المنطقية — ثم ادمج النتيجة النهائية كاملة."
             ),
             "userAnswerCheck" to Schema.string(
-                description = "حالة اختيار أو إدخال الطالب مقارنة بالإجابة الصحيحة للسؤال النشط: NONE إذا لم يختر/يكتب بعد، CORRECT إذا طابقت الإجابة الصحيحة، WRONG إذا اختار/كتب إجابة خاطئة."
+                description = "حالة اختيار أو إدخال الطالب مقارنة بالإجابة الصحيحة: NONE أو CORRECT أو WRONG أو UNKNOWN."
             ),
             "detectedUserInput" to Schema.string(
                 description = "النص أو الاختيار الذي اختاره أو كتبه الطالب حالياً (فارغ إذا لم يختر بعد).",
@@ -86,22 +130,19 @@ class GeminiTrainingAssistant {
             "isCurrentQuestionAnswered" to Schema.boolean(
                 description = "true إذا كان الطالب قد اختار أو كتب إجابة للسؤال النشط."
             ),
-            "questionFingerprint" to Schema.string(
-                description = "معرّف نصي ثابت وقصير للسؤال الظاهر حالياً لقفله ومنع إعادة الوميض."
-            ),
             "answers" to Schema.array(
-                description = "جميع الإجابات الدقيقة لكل الأسئلة الكاملة الظاهرة (بما في ذلك الأسئلة المتجاورة جنباً إلى جنب)، مرتبة (1 ثم 2 ثم 3...).",
+                description = "جميع الإجابات الدقيقة لكل الأسئلة المستخرجة، مرتبة (1 ثم 2 ثم 3...).",
                 items = Schema.obj(
                     properties = mapOf(
-                        "number" to Schema.integer(description = "رقم السؤال على الشاشة (1، 2، 3...)"),
+                        "number" to Schema.integer(description = "رقم السؤال (1، 2، 3...)."),
                         "shortAnswer" to Schema.string(
-                            description = "الناتج النهائي الكامل والنظيف فقط بدون رقم الاختيار أو نقطة دمج: مثال \"60\" أو \"Alex_9\" أو \"Cairo_7\" أو \"true\"."
+                            description = "الإجابة النهائية الكاملة والنظيفة بدون رقم الاختيار أو نقطة دمج: مثال \"60\" أو \"3.60\" أو \"Alex_9\" أو \"true\"."
                         ),
                         "isManualInput" to Schema.boolean(
-                            description = "true فقط إذا كان السؤال يتطلب كتابة نص أو كود في حقل إدخال."
+                            description = "true إذا كان السؤال يتطلب إدخالاً يدوياً أو كتابة كود."
                         ),
                         "copyValue" to Schema.string(
-                            description = "القيمة النهائية الكاملة الدقيقة الحساسة لحالة الأحرف الجاهزة للنسخ إن كان isManualInput = true (مثال: \"Alex_9\").",
+                            description = "القيمة الكاملة الدقيقة الحساسة لحالة الأحرف (بما فيها فواصل الأسطر للأكواد متعددة الأسطر) الجاهزة للنسخ.",
                             nullable = true
                         )
                     ),
@@ -111,45 +152,71 @@ class GeminiTrainingAssistant {
         )
     )
 
-    private fun createVisionModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+    private fun createDetectModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
             systemInstruction = content {
                 text(
-                    "أنت محرك حل وتحقق برمجي عالي الدقة لتطبيق مساعد توفاس.\n" +
-                        "1. تحقق أولاً إن كانت لوحة المفاتيح مفتوحة (isKeyboardOpen = true).\n" +
-                        "2. اقرأ فقط الأسئلة البرمجية الكاملة والمقروءة (تجاهل الإطارات المقطوعة أثناء التمرير). إذا ظهر سؤالان متجاوران، احسبهما معاً وأعدهما بالترتيب (number = 1 ثم 2) في نفس الاستجابة دون خلط نصوصهما.\n" +
-                        "3. في حقل traceCheck نفّذ الكود خطوة بخطوة ولا تتوقف عند أول جزء:\n" +
-                        "   - عند وجود دمج نصوص (+) مثل `str.slice(0, 4) + \"_\" + (15 - 6)`، احسب **كل جزء كاملاً** (تقطيع النص 0-based، النصوص الحرفية مثل \"_\"، وكل عملية حسابية/منطقية) ثم ادمج الناتج الكامل (`Alex_9` وليس `Alex` أبداً!).\n" +
-                        "   - انتبه بدقة لحالة الأحرف (`toUpperCase`/`toLowerCase`)، دوال المصفوفات (`.length`, `.push()`, `.pop()`, `.slice()`)، والمعاملات (`+`, `-`, `*`, `/`, `%`, `%=`, `===`, `!==`, `!`, `&&`, `||`).\n" +
-                        "4. تنسيق الإجابة الدقيق (ممنوع دمج رقم الاختيار مع الإجابة بنقطة مثل \"3.60\"):\n" +
-                        "   - للاختيارات: أعد **قيمة الإجابة الفعلية الكاملة فقط** بدون رقم الاختيار (مثال: \"60\") مع isManualInput = false.\n" +
-                        "   - للإدخال الحر/النصي: أعد الناتج **الكامل الحساس لحالة الأحرف بالضبط** بدون مسافات زائدة (مثل \"Alex_9\", \"Cairo_7\", \"GAD_5\", \"true\", \"10\") في shortAnswer و copyValue مع isManualInput = true.\n" +
-                        "5. إذا أُرسل activeQuestionHint وكان **نفس** السؤال ما زال ظاهراً، تحقق من إجابة الطالب الحالية: NONE أو CORRECT (صمت تام وإخفاء) أو WRONG (تنبيه بالصواب مع detectedUserInput). أما إذا تغيّر السؤال أو ظهر سؤال جديد فتجاهل التلميح السابق فوراً وحل السؤال الجديد وأعد إجابته كاملة." +
-                        WebFundamentalsKnowledge.SYSTEM_RULES
+                    "مهمتك الوحيدة هي اكتشاف وقراءة أسئلة البرمجة من الصورة بسرعة ودقة، **ولا تقم بحلها**.\n" +
+                        "1. تحقق إن كانت لوحة المفاتيح مفتوحة (isKeyboardOpen).\n" +
+                        "2. اعتبر hasProgrammingQuestion = true فقط إذا ظهر سؤال برمجة حقيقي (JS أو HTML أو CSS أو منطق برمجي/كود/اختيارات برمجية).\n" +
+                        "3. استخرج نص كل سؤال ظاهر كاملاً بالترتيب (1، 2، 3...) مع الكود والاختيارات بدقة، واحتفظ برموز الكود كما هي.\n" +
+                        "4. أعطِ questionId ثابتاً وقصيراً يعتمد على محتوى السؤال."
                 )
             },
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
-                responseSchema = screenSchema
-                maxOutputTokens = 8192
+                responseSchema = detectSchema
+                maxOutputTokens = 1536
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
             }
         )
 
-    private val primaryVisionModel by lazy {
-        // gemini-4-hydrogen (MEDIUM): تفكير أعمق لتحقيق أعلى دقة ممكنة في تتبّع الكود والأسئلة المتجاورة
-        createVisionModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.MEDIUM)
+    private fun createSolveModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = content {
+                text(
+                    "أنت محرك حل وتحقق برمجي عالي الدقة لتطبيق مساعد توفاس وسبريكس (أداة تدريب ومذاكرة).\n" +
+                        "1. تستقبل نص السؤال البرمجي المستخرج بالفعل — احسب الإجابة الدقيقة لكل سؤال بالترتيب (1 ثم 2...).\n" +
+                        "2. في traceCheck تتبّع الكود خطوة بخطوة ولا تتوقف عند أول جزء:\n" +
+                        "   - عند وجود دمج نصوص (+) مثل `str.slice(0, 4) + \"_\" + (15 - 6)` احسب كل جزء كاملاً ثم ادمج الناتج الكامل (`Alex_9`).\n" +
+                        "   - حافظ على الأعداد العشرية الدقيقة مثل `3.60` و`0.25`.\n" +
+                        "   - للاختيارات: أعد قيمة الإجابة الفعلية فقط بدون رقم الاختيار (مثال: `60`).\n" +
+                        "   - للإدخال اليدوي/الأكواد: أعد القيمة الكاملة الحساسة لحالة الأحرف وفواصل الأسطر في shortAnswer و copyValue.\n" +
+                        "3. حدد userAnswerCheck بدقة: NONE أو CORRECT أو WRONG أو UNKNOWN (لا ترجع CORRECT دون تأكد)." +
+                        WebFundamentalsKnowledge.SYSTEM_RULES
+                )
+            },
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = solveSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            }
+        )
+
+    // Detect & Read: سريع جداً (gemini-3.5-flash-lite MINIMAL -> احتياطي gemini-4-hydrogen LOW)
+    private val primaryDetectModel by lazy {
+        createDetectModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    }
+    private val fallbackDetectModel by lazy {
+        createDetectModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
-    private val fallbackVisionModel by lazy {
-        // gemini-3.5-flash-lite (LOW): احتياطي سريع مع الحفاظ على دقة التتبع
-        createVisionModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.LOW)
+    // Solve: سريع ودقيق بدون MEDIUM/HIGH المبطئ (gemini-4-hydrogen LOW -> احتياطي gemini-3.5-flash-lite LOW)
+    private val primarySolveModel by lazy {
+        createSolveModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    }
+    private val fallbackSolveModel by lazy {
+        createSolveModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.LOW)
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
+    internal fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
@@ -164,88 +231,338 @@ class GeminiTrainingAssistant {
         return false
     }
 
+    internal fun verifyUserAnswer(
+        expectedAnswer: String,
+        detectedUserInput: String,
+        modelCheck: UserAnswerCheck
+    ): UserAnswerCheck {
+        val expected = expectedAnswer.trim()
+        val actual = detectedUserInput.trim()
+        if (expected.isEmpty() || actual.isEmpty()) {
+            return modelCheck
+        }
+        if (actual == expected) {
+            return UserAnswerCheck.CORRECT
+        }
+        val expectedNum = expected.toBigDecimalOrNull()
+        val actualNum = actual.toBigDecimalOrNull()
+        if (expectedNum != null && actualNum != null) {
+            return if (expectedNum.compareTo(actualNum) == 0) {
+                UserAnswerCheck.CORRECT
+            } else {
+                UserAnswerCheck.WRONG
+            }
+        }
+        return UserAnswerCheck.WRONG
+    }
+
     internal suspend fun <T> executeWithRetryAndFallback(
         maxPrimaryAttempts: Int = 2,
-        baseRetryDelayMs: Long = 800L,
+        baseRetryDelayMs: Long = 500L,
+        primaryTimeoutMs: Long = SOLVE_PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = SOLVE_FALLBACK_TIMEOUT_MS,
         primaryCall: suspend () -> T,
         fallbackCall: suspend () -> T,
         delayFn: suspend (Long) -> Unit = { delay(it) },
         isTransient: (Exception) -> Boolean = ::isTransientAiFailure
     ): T {
-        for (attempt in 0 until maxPrimaryAttempts) {
+        val safeAttempts = maxPrimaryAttempts.coerceAtLeast(1)
+        for (attempt in 0 until safeAttempts) {
             try {
-                return withTimeout(PRIMARY_TIMEOUT_MS) { primaryCall() }
+                return withTimeout(primaryTimeoutMs) { primaryCall() }
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
-                Log.w(TAG, "Primary vision model timed out (attempt ${attempt + 1}/$maxPrimaryAttempts)", e)
+                Log.w(TAG, "Primary model timed out (attempt ${attempt + 1}/$safeAttempts)", e)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (!isTransient(e)) {
                     throw e
                 }
-                Log.w(TAG, "Primary vision model transient error (attempt ${attempt + 1}/$maxPrimaryAttempts)", e)
+                Log.w(TAG, "Primary model transient error (attempt ${attempt + 1}/$safeAttempts)", e)
             }
-            if (attempt < maxPrimaryAttempts - 1) {
+            if (attempt < safeAttempts - 1) {
                 val backoffMs = baseRetryDelayMs * (1L shl attempt)
                 delayFn(backoffMs)
             }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { fallbackCall() }
+        return withTimeout(fallbackTimeoutMs) { fallbackCall() }
     }
 
-    private suspend fun <T> runWithFallback(
-        block: suspend (GenerativeModel) -> T
-    ): T = executeWithRetryAndFallback(
-        primaryCall = { block(primaryVisionModel) },
-        fallbackCall = { block(fallbackVisionModel) }
-    )
-
-    suspend fun analyzeScreen(
-        screenshot: Bitmap,
-        activeQuestionHint: String? = null
-    ): ScreenScanResult {
-        val hintText = if (!activeQuestionHint.isNullOrBlank()) {
-            "\nتلميح السؤال السابق: ($activeQuestionHint). إذا كان نفس السؤال ما زال ظاهراً فتحقق من اختيار/إدخال الطالب (NONE/CORRECT/WRONG). أما إذا ظهر سؤال جديد أو مختلف، فتجاهل التلميح وحل السؤال الجديد فوراً وأعد إجابته الكاملة."
-        } else {
-            ""
-        }
+    /**
+     * المرحلة 1: اكتشاف وجود سؤال برمجة وقراءة نصه فقط (سريع جداً).
+     */
+    suspend fun detectAndReadQuestion(screenshot: Bitmap): QuestionDetectionResult {
+        val startedAtNs = System.nanoTime()
         val prompt = content {
             image(screenshot)
             text(
-                "افحص الشاشة بدقة: هل لوحة المفاتيح مفتوحة؟ وهل يوجد سؤال برمجي أو اختيارات أو إدخال يدوي؟ " +
-                    "تأكد من حساب كل خطوة في traceCheck ثم أعد النتيجة الصافية الكاملة بالترتيب (1 ثم 2...).$hintText"
+                "افحص الشاشة فقط لاكتشاف وقراءة أي سؤال برمجة كامل ومقروء مع الكود والاختيارات. " +
+                    "لا تقم بحل السؤال."
             )
         }
 
-        val rawResponse = runWithFallback { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+        val rawResponse = executeWithRetryAndFallback(
+            maxPrimaryAttempts = 2,
+            baseRetryDelayMs = 400L,
+            primaryTimeoutMs = DETECT_PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = DETECT_FALLBACK_TIMEOUT_MS,
+            primaryCall = {
+                val buf = StringBuilder()
+                primaryDetectModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
                 }
+                buf.toString()
+            },
+            fallbackCall = {
+                val buf = StringBuilder()
+                fallbackDetectModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
+                }
+                buf.toString()
             }
-            buffer.toString()
-        }.trim()
+        ).trim()
 
-        return parseScreenScanResponse(rawResponse)
+        val detectMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+        val parsed = parseDetectionResponse(rawResponse).copy(detectDurationMs = detectMs)
+        Log.d(
+            TAG,
+            "Stage1 Detect&Read: ms=${detectMs} hasQ=${parsed.hasProgrammingQuestion} " +
+                "readOk=${parsed.readSucceeded} count=${parsed.questions.size} id=${parsed.questionId}"
+        )
+        return parsed
     }
 
-    internal fun parseScreenScanResponse(rawResponse: String): ScreenScanResult {
+    /**
+     * المرحلة 2: حل الأسئلة المستخرجة نصياً فقط (دون إعادة إرسال الصورة إلى Gemini).
+     */
+    suspend fun solveExtractedQuestions(
+        detection: QuestionDetectionResult,
+        activeQuestionHint: String? = null
+    ): ScreenScanResult {
+        if (!detection.readSucceeded || detection.questions.isEmpty()) {
+            return ScreenScanResult(
+                hasProgrammingQuestion = detection.hasProgrammingQuestion,
+                isKeyboardOpen = detection.isKeyboardOpen,
+                isCurrentQuestionAnswered = false,
+                userAnswerCheck = UserAnswerCheck.UNKNOWN,
+                detectedUserInput = "",
+                answers = emptyList(),
+                questionFingerprint = detection.questionId
+            )
+        }
+
+        val formattedQuestions = detection.questions
+            .sortedBy { it.number }
+            .joinToString("\n\n") { q ->
+                val mode = if (q.isManualInput) "إدخال يدوي/كود" else "اختيار من متعدد أو ناتج مباشر"
+                "السؤال ${q.number} ($mode):\n${q.questionText}"
+            }
+
+        val hintText = if (!activeQuestionHint.isNullOrBlank()) {
+            "\nتلميح السؤال النشط السابق: ($activeQuestionHint). " +
+                "إذا ظهر اختيار/إدخال الطالب فتحقق منه (NONE/CORRECT/WRONG/UNKNOWN)."
+        } else {
+            ""
+        }
+
+        val startedAtNs = System.nanoTime()
+        var firstTokenMs = 0L
+        val promptText = "حل الأسئلة البرمجية التالية بدقة وأعد الناتج المنظم بالترتيب:\n\n$formattedQuestions$hintText"
+
+        val rawResponse = executeWithRetryAndFallback(
+            maxPrimaryAttempts = 2,
+            baseRetryDelayMs = 500L,
+            primaryTimeoutMs = SOLVE_PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = SOLVE_FALLBACK_TIMEOUT_MS,
+            primaryCall = {
+                val buf = StringBuilder()
+                primarySolveModel.generateContentStream(promptText).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        if (firstTokenMs == 0L) {
+                            firstTokenMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+                        }
+                        buf.append(delta)
+                    }
+                }
+                buf.toString()
+            },
+            fallbackCall = {
+                val buf = StringBuilder()
+                fallbackSolveModel.generateContentStream(promptText).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        if (firstTokenMs == 0L) {
+                            firstTokenMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+                        }
+                        buf.append(delta)
+                    }
+                }
+                buf.toString()
+            }
+        ).trim()
+
+        val totalMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+        Log.d(TAG, "Stage2 Solve (text-only): ms=${totalMs} ttft=${firstTokenMs} chars=${rawResponse.length}")
+
+        val parsedResult = parseScreenScanResponse(rawResponse, fallbackQuestionId = detection.questionId)
+        val verifiedCheck = if (!activeQuestionHint.isNullOrBlank()) {
+            verifyUserAnswer(
+                expectedAnswer = activeQuestionHint,
+                detectedUserInput = parsedResult.detectedUserInput,
+                modelCheck = parsedResult.userAnswerCheck
+            )
+        } else {
+            parsedResult.userAnswerCheck
+        }
+
+        // عدم إخفاء الإجابة الصحيحة بسبب خطأ تصنيف hasProgrammingQuestion إن وُجدت إجابة مستخرجة فعلياً
+        val resolvedHasQuestion = detection.hasProgrammingQuestion || parsedResult.answers.isNotEmpty()
+
+        return parsedResult.copy(
+            hasProgrammingQuestion = resolvedHasQuestion,
+            userAnswerCheck = verifiedCheck,
+            analysisDurationMs = totalMs,
+            timeToFirstTokenMs = firstTokenMs
+        )
+    }
+
+    /**
+     * منسّق المراحل الثلاث القابل للاختبار:
+     * Detected (قبل الحل) -> Reading Succeeded -> Solving -> Answer Ready (أو Error دون اختلاق إجابة).
+     * يحترم isCurrent() بحيث يلغي السؤال الأحدث أي نتيجة متأخرة لسؤال أقدم.
+     */
+    internal suspend fun runTwoStagePipeline(
+        detectFn: suspend () -> QuestionDetectionResult,
+        solveFn: suspend (QuestionDetectionResult) -> ScreenScanResult,
+        onDetected: (questionId: String) -> Unit,
+        onReadingSucceeded: (questionId: String) -> Unit,
+        onSolving: (questionId: String) -> Unit,
+        onAnswerReady: (questionId: String, result: ScreenScanResult) -> Unit,
+        onError: (questionId: String, message: String) -> Unit,
+        isCurrent: () -> Boolean
+    ): ScreenScanResult? {
+        val detection = detectFn()
+        if (!isCurrent()) return null
+
+        if (detection.isKeyboardOpen) {
+            return ScreenScanResult(
+                hasProgrammingQuestion = detection.hasProgrammingQuestion,
+                isKeyboardOpen = true,
+                isCurrentQuestionAnswered = false,
+                userAnswerCheck = UserAnswerCheck.NONE,
+                detectedUserInput = "",
+                answers = emptyList(),
+                questionFingerprint = detection.questionId,
+                analysisDurationMs = detection.detectDurationMs
+            )
+        }
+
+        if (!detection.hasProgrammingQuestion) {
+            return null
+        }
+
+        val qId = detection.questionId.ifBlank {
+            detection.questions.joinToString("|") { "${it.number}:${it.questionText.take(24)}" }
+        }
+
+        // المرحلة 1: إظهار الفقاعة فوراً قبل بدء الحل
+        onDetected(qId)
+
+        if (!detection.readSucceeded || detection.questions.isEmpty()) {
+            onError(qId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
+            return null
+        }
+
+        // المرحلة 2: تأكيد قراءة السؤال ثم إظهار جارٍ الحل
+        onReadingSucceeded(qId)
+        if (!isCurrent()) return null
+        onSolving(qId)
+
+        val solved = solveFn(detection)
+        if (!isCurrent()) return null
+
+        if (solved.answers.isEmpty()) {
+            onError(qId, "تعذّر استخراج حل مؤكد لهذا السؤال")
+            return solved
+        }
+
+        // المرحلة 3: عرض الحل النهائي الكامل
+        onAnswerReady(qId, solved)
+        return solved
+    }
+
+    internal fun parseDetectionResponse(rawResponse: String): QuestionDetectionResult {
         val trimmed = rawResponse.trim()
         if (trimmed.isBlank()) {
-            return ScreenScanResult(false, false, false, UserAnswerCheck.UNKNOWN, "", emptyList(), "")
+            return QuestionDetectionResult(
+                hasProgrammingQuestion = false,
+                readSucceeded = false,
+                isKeyboardOpen = false,
+                questionId = "",
+                questions = emptyList(),
+                errorMessage = "استجابة فارغة أثناء قراءة السؤال"
+            )
         }
 
-        val jsonString = if (trimmed.startsWith("{")) {
-            trimmed
-        } else {
-            val start = trimmed.indexOf('{')
-            val end = trimmed.lastIndexOf('}')
-            if (start in 0 until end) trimmed.substring(start, end + 1) else trimmed
+        val jsonString = extractJsonObject(trimmed)
+        val json = try {
+            JSONObject(jsonString)
+        } catch (e: JSONException) {
+            Log.w(TAG, "Invalid detection JSON", e)
+            return QuestionDetectionResult(
+                hasProgrammingQuestion = false,
+                readSucceeded = false,
+                isKeyboardOpen = false,
+                questionId = "",
+                questions = emptyList(),
+                errorMessage = "تعذّر قراءة بنية السؤال"
+            )
         }
 
+        val isKeyboardOpen = json.optBoolean("isKeyboardOpen", false)
+        val rawId = json.optString("questionId", "").trim()
+        val array = json.optJSONArray("questions")
+        val extracted = mutableListOf<ExtractedQuestion>()
+        if (array != null) {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val number = item.optInt("number", i + 1)
+                val text = item.optString("questionText", "").trim()
+                val isManual = item.optBoolean("isManualInput", false)
+                if (text.isNotEmpty()) {
+                    extracted.add(ExtractedQuestion(number = number, questionText = text, isManualInput = isManual))
+                }
+            }
+        }
+        val sorted = extracted.sortedBy { it.number }
+        val hasQ = json.optBoolean("hasProgrammingQuestion", false) || sorted.isNotEmpty()
+        val readOk = sorted.isNotEmpty()
+        val resolvedId = rawId.ifBlank {
+            if (sorted.isNotEmpty()) sorted.joinToString("|") { "q${it.number}:${it.questionText.hashCode()}" } else ""
+        }
+
+        return QuestionDetectionResult(
+            hasProgrammingQuestion = hasQ,
+            readSucceeded = readOk,
+            isKeyboardOpen = isKeyboardOpen,
+            questionId = resolvedId,
+            questions = sorted,
+            errorMessage = if (hasQ && !readOk) "تعذّر قراءة نص السؤال بوضوح" else null
+        )
+    }
+
+    internal fun parseScreenScanResponse(
+        rawResponse: String,
+        fallbackQuestionId: String = ""
+    ): ScreenScanResult {
+        val trimmed = rawResponse.trim()
+        if (trimmed.isBlank()) {
+            return ScreenScanResult(false, false, false, UserAnswerCheck.UNKNOWN, "", emptyList(), fallbackQuestionId)
+        }
+
+        val jsonString = extractJsonObject(trimmed)
         val json = try {
             JSONObject(jsonString)
         } catch (e: JSONException) {
@@ -257,7 +574,7 @@ class GeminiTrainingAssistant {
                 userAnswerCheck = UserAnswerCheck.UNKNOWN,
                 detectedUserInput = "",
                 answers = emptyList(),
-                questionFingerprint = ""
+                questionFingerprint = fallbackQuestionId
             )
         }
 
@@ -274,21 +591,7 @@ class GeminiTrainingAssistant {
         val rawUserInput = if (json.isNull("detectedUserInput")) "" else json.optString("detectedUserInput", "").trim()
         val detectedUserInput = if (rawUserInput == "null") "" else rawUserInput
         val array = json.optJSONArray("answers")
-        val hasQuestion = json.optBoolean("hasProgrammingQuestion", false) ||
-            (array != null && array.length() > 0)
-        val fingerprint = json.optString("questionFingerprint", "").trim()
-
-        if (isKeyboardOpen) {
-            return ScreenScanResult(
-                hasProgrammingQuestion = hasQuestion,
-                isKeyboardOpen = true,
-                isCurrentQuestionAnswered = isAnswered,
-                userAnswerCheck = answerCheck,
-                detectedUserInput = detectedUserInput,
-                answers = emptyList(),
-                questionFingerprint = fingerprint
-            )
-        }
+        val fingerprint = json.optString("questionFingerprint", fallbackQuestionId).trim()
 
         val parsed = mutableListOf<OrderedBubbleAnswer>()
         if (array != null) {
@@ -313,14 +616,26 @@ class GeminiTrainingAssistant {
             }
         }
 
+        val hasQuestion = json.optBoolean("hasProgrammingQuestion", false) || parsed.isNotEmpty()
+
         return ScreenScanResult(
-            hasProgrammingQuestion = hasQuestion && (parsed.isNotEmpty() || answerCheck == UserAnswerCheck.CORRECT || answerCheck == UserAnswerCheck.WRONG),
-            isKeyboardOpen = false,
+            hasProgrammingQuestion = hasQuestion,
+            isKeyboardOpen = isKeyboardOpen,
             isCurrentQuestionAnswered = isAnswered || answerCheck == UserAnswerCheck.CORRECT || answerCheck == UserAnswerCheck.WRONG,
             userAnswerCheck = answerCheck,
             detectedUserInput = detectedUserInput,
             answers = parsed.sortedBy { it.number },
             questionFingerprint = fingerprint
         )
+    }
+
+    private fun extractJsonObject(trimmed: String): String {
+        return if (trimmed.startsWith("{")) {
+            trimmed
+        } else {
+            val start = trimmed.indexOf('{')
+            val end = trimmed.lastIndexOf('}')
+            if (start in 0 until end) trimmed.substring(start, end + 1) else trimmed
+        }
     }
 }
