@@ -720,4 +720,58 @@ class AssistantRegressionTest {
         assertEquals(UserAnswerCheck.WRONG, solved.userAnswerCheck)
         assertEquals("3", solved.answers.first().shortText)
     }
+
+    // 19: لا يُطلق تنبيه الخطأ قبل تأكيد الإرسال وثبات الإجابة عبر فحصين متتاليين
+    @Test
+    fun `isReliableWrongSubmission prevents premature alerts during typing and requires confirmation`() {
+        // إجابة غير مرسلة / قيد الكتابة
+        val unsubmitted = FloatingBubbleService.isReliableWrongSubmission(
+            isCurrentQuestionAnswered = false,
+            detectedUserInput = "12",
+            lastAlertedAttempt = "",
+            pendingAttempt = "12"
+        )
+        assertFalse(unsubmitted.first)
+        assertEquals("", unsubmitted.second)
+
+        // أول رصد لإجابة مرسلة خاطئة -> انتظار تأكيد ثاني قبل التنبيه
+        val firstSeen = FloatingBubbleService.isReliableWrongSubmission(
+            isCurrentQuestionAnswered = true,
+            detectedUserInput = "12",
+            lastAlertedAttempt = "",
+            pendingAttempt = ""
+        )
+        assertFalse(firstSeen.first)
+        assertEquals("12", firstSeen.second)
+
+        // ثاني رصد متطابق -> تأكيد وإظهار تنبيه الخطأ
+        val confirmed = FloatingBubbleService.isReliableWrongSubmission(
+            isCurrentQuestionAnswered = true,
+            detectedUserInput = "12",
+            lastAlertedAttempt = "",
+            pendingAttempt = "12"
+        )
+        assertTrue(confirmed.first)
+        assertEquals("", confirmed.second)
+
+        // نفس الإجابة بعد التنبيه -> عدم التكرار
+        val duplicate = FloatingBubbleService.isReliableWrongSubmission(
+            isCurrentQuestionAnswered = true,
+            detectedUserInput = "12",
+            lastAlertedAttempt = "12",
+            pendingAttempt = "12"
+        )
+        assertFalse(duplicate.first)
+        assertEquals("", duplicate.second)
+
+        // إجابة جديدة مختلفة -> بدء تأكيد جديد لها
+        val newAttempt = FloatingBubbleService.isReliableWrongSubmission(
+            isCurrentQuestionAnswered = true,
+            detectedUserInput = "99",
+            lastAlertedAttempt = "12",
+            pendingAttempt = ""
+        )
+        assertFalse(newAttempt.first)
+        assertEquals("99", newAttempt.second)
+    }
 }

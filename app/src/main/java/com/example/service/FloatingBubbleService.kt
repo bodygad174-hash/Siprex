@@ -106,6 +106,7 @@ class FloatingBubbleService : Service() {
     private var lockedCopyPayload: String = ""
     private var lockedIsManualInput: Boolean = false
     private var lockedWrongAttemptKey: String = ""
+    private var pendingWrongAttemptKey: String = ""
     private var lockedAnswerCount: Int = 0
     private val completedQuestionIds = mutableSetOf<String>()
     private var consecutiveErrors: Int = 0
@@ -468,15 +469,25 @@ class FloatingBubbleService : Service() {
                                     )
                                     when (checkResult.userAnswerCheck) {
                                         UserAnswerCheck.CORRECT -> {
-                                            // إكمال صامت تماماً: لا فقاعة ولا رسالة نجاح
-                                            completedQuestionIds.add(detectedId)
-                                            clearQuestionLock()
-                                            BubbleStateBus.markQuestionCompleted(detectedId)
+                                            if (checkResult.isCurrentQuestionAnswered) {
+                                                // إكمال صامت تماماً: لا فقاعة ولا رسالة نجاح
+                                                completedQuestionIds.add(detectedId)
+                                                clearQuestionLock()
+                                                BubbleStateBus.markQuestionCompleted(detectedId)
+                                            } else {
+                                                pendingWrongAttemptKey = ""
+                                            }
                                         }
                                         UserAnswerCheck.WRONG -> {
-                                            val attemptKey = checkResult.detectedUserInput.trim()
-                                            if (shouldShowWrongAnswerAlert(attemptKey, lockedWrongAttemptKey)) {
-                                                lockedWrongAttemptKey = attemptKey
+                                            val (shouldAlert, nextPending) = isReliableWrongSubmission(
+                                                isCurrentQuestionAnswered = checkResult.isCurrentQuestionAnswered,
+                                                detectedUserInput = checkResult.detectedUserInput,
+                                                lastAlertedAttempt = lockedWrongAttemptKey,
+                                                pendingAttempt = pendingWrongAttemptKey
+                                            )
+                                            pendingWrongAttemptKey = nextPending
+                                            if (shouldAlert) {
+                                                lockedWrongAttemptKey = checkResult.detectedUserInput.trim()
                                                 BubbleStateBus.showWrongAnswerAlert(
                                                     expectedDisplay = lockedExpectedDisplay,
                                                     copyPayload = lockedCopyPayload,
@@ -488,7 +499,8 @@ class FloatingBubbleService : Service() {
                                         }
                                         UserAnswerCheck.NONE,
                                         UserAnswerCheck.UNKNOWN -> {
-                                            // لا توجد إجابة مؤكدة مرسلة بعد — إبقاء الفقاعة مخفية ومتابعة المراقبة
+                                            // لا توجد إجابة مؤكدة مرسلة بعد — إعادة ضبط المرشح وإبقاء الفقاعة مخفية
+                                            pendingWrongAttemptKey = ""
                                         }
                                     }
                                 }
@@ -598,7 +610,9 @@ class FloatingBubbleService : Service() {
                                     },
                                     onError = { qId, message ->
                                         if (generation == pipelineGeneration) {
-                                            BubbleStateBus.showError(message, qId)
+                                            Log.w(TAG, "Pipeline silent error for $qId: $message")
+                                            BubbleStateBus.setDiagnosticStatus(message)
+                                            BubbleStateBus.hideAndMonitorAnswer(qId)
                                         }
                                     },
                                     isCurrent = { generation == pipelineGeneration && isActive }
@@ -613,11 +627,12 @@ class FloatingBubbleService : Service() {
                                 nextDelayMs = if (solved == null) SCAN_INTERVAL_IDLE_MS else SCAN_INTERVAL_SHOWN_MS
                             } catch (e: TimeoutCancellationException) {
                                 if (generation != pipelineGeneration) return@launch
-                                Log.w(TAG, "Three-stage pipeline timed out — exponentially backing off", e)
+                                Log.w(TAG, "Three-stage pipeline timed out — retrying silently", e)
                                 consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
                                 lastAnalyzedFrameHash = 0L
                                 pendingFrameHash = 0L
-                                BubbleStateBus.showError("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
+                                BubbleStateBus.setDiagnosticStatus("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
+                                BubbleStateBus.hideAndMonitorAnswer()
                                 nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                             } catch (e: CancellationException) {
                                 throw e
@@ -626,16 +641,18 @@ class FloatingBubbleService : Service() {
                                 val isTransient = geminiSolver.isTransientAiFailure(e) ||
                                     e is java.io.IOException
                                 if (isTransient) {
-                                    Log.w(TAG, "Three-stage pipeline transient error — backing off", e)
+                                    Log.w(TAG, "Three-stage pipeline transient error — retrying silently", e)
                                     consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
                                     lastAnalyzedFrameHash = 0L
                                     pendingFrameHash = 0L
-                                    BubbleStateBus.showError("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                    BubbleStateBus.setDiagnosticStatus("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                    BubbleStateBus.hideAndMonitorAnswer()
                                     nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                                 } else {
                                     Log.e(TAG, "Three-stage pipeline non-transient error — pausing retries for this frame", e)
                                     lastAnalyzedFrameHash = currentHash
-                                    BubbleStateBus.showError("تعذّر التحقق من الاتصال أو الصلاحية")
+                                    BubbleStateBus.setDiagnosticStatus("تعذّر التحقق من الاتصال أو الصلاحية")
+                                    BubbleStateBus.hideAndMonitorAnswer()
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
                             } finally {
@@ -794,6 +811,7 @@ class FloatingBubbleService : Service() {
         lockedCopyPayload = ""
         lockedIsManualInput = false
         lockedWrongAttemptKey = ""
+        pendingWrongAttemptKey = ""
         cachedDetectionHash = 0L
         cachedDetection = null
     }
@@ -1084,31 +1102,14 @@ class FloatingBubbleService : Service() {
             }
 
             BubbleDisplayMode.ERROR -> {
+                // حصر ظهور الفقاعة في الحالات الثلاث المتفق عليها فقط — الأخطاء الخلفية تُسجل في الحالة الداخلية دون إزعاج المستخدم
+                solutionAutoHideJob?.cancel()
+                wrongAlertAutoHideJob?.cancel()
                 root.animate().cancel()
                 root.alpha = 1f
                 root.scaleX = 1f
                 root.scaleY = 1f
-                root.visibility = View.VISIBLE
-                root.setPadding(dp(10), dp(6), dp(8), dp(6))
-                root.background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(18).toFloat()
-                    setColor(Color.parseColor("#2A1A0E"))
-                    setStroke(dp(2), Color.parseColor("#F59E0B"))
-                }
-                iconBox.layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
-                icon.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
-
-                pillText.text = state.shortAnswerText.ifBlank { "تعذّر قراءة السؤال" }
-                pillText.setTextColor(Color.parseColor("#FDE68A"))
-                pillText.visibility = View.VISIBLE
-
-                close.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#4A2F18"))
-                }
-                close.setTextColor(Color.parseColor("#FCD34D"))
-                close.visibility = View.VISIBLE
+                root.visibility = View.GONE
             }
 
             BubbleDisplayMode.ANSWER_READY,
@@ -1269,6 +1270,29 @@ class FloatingBubbleService : Service() {
             val normalizedAttempt = detectedAttempt.trim()
             if (normalizedAttempt.isEmpty()) return false
             return normalizedAttempt != lastAlertedAttempt.trim()
+        }
+
+        /**
+         * تأكيد مستقل وموثوق قبل إطلاق تنبيه الخطأ:
+         * - يتطلب أن تكون الإجابة مرسلة/مكتملة (isCurrentQuestionAnswered == true).
+         * - يتجاهل الإدخال الفارغ أو نفس الإجابة التي نُبّه عليها سابقاً.
+         * - يتطلب ثبات الإجابة عبر فحصين متتاليين لمنع التنبيه المبكر أثناء الكتابة.
+         */
+        internal fun isReliableWrongSubmission(
+            isCurrentQuestionAnswered: Boolean,
+            detectedUserInput: String,
+            lastAlertedAttempt: String,
+            pendingAttempt: String
+        ): Pair<Boolean, String> {
+            if (!isCurrentQuestionAnswered) return false to ""
+            val normalized = detectedUserInput.trim()
+            if (normalized.isEmpty()) return false to ""
+            if (normalized == lastAlertedAttempt.trim()) return false to ""
+            return if (normalized == pendingAttempt.trim()) {
+                true to ""
+            } else {
+                false to normalized
+            }
         }
 
         internal fun shouldCancelActiveQuestion(
