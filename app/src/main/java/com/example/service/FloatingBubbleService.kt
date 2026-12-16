@@ -130,8 +130,10 @@ class FloatingBubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // يجب فحص انتهاء الجلسة قبل initFromPrefs لأن initFromPrefs يصفّر KEY_SESSION_ENDS_AT عند الانتهاء
+        val expiredBeforeInit = isPersistedSessionExpired()
         BubbleStateBus.initFromPrefs(this)
-        if (isPersistedSessionExpired()) {
+        if (expiredBeforeInit) {
             handleSessionExpired()
             return
         }
@@ -155,6 +157,12 @@ class FloatingBubbleService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopScreenWatching()
             SessionPreferences.clearExpiredSession(this)
+            BubbleStateBus.setServiceRunning(false)
+            try {
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(NOTIFICATION_ID)
+            } catch (_: Exception) {
+            }
             stopSelf()
             return START_NOT_STICKY
         }
