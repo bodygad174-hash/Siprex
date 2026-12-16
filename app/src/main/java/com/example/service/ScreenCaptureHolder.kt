@@ -3,8 +3,9 @@ package com.example.service
 import android.content.Intent
 
 /**
- * يحتفظ مؤقتاً بتصريح MediaProjection الرسمي (بعد موافقة المستخدم)
- * لتمكين خدمة الروبوت من قراءة الشاشة تلقائياً واكتشاف أسئلة البرمجة.
+ * يحتفظ بتصريح MediaProjection الرسمي داخل الذاكرة أثناء حياة العملية الحالية.
+ * ملاحظة أمنية في Android: لا يمكن حفظ رمز MediaProjection أو استعادته بعد موت العملية،
+ * لذلك إذا أُعيد تشغيل الخدمة دون تصريح نشط تبلغ الخدمة المستخدم بإعادة منح الإذن بوضوح.
  */
 object ScreenCaptureHolder {
     var resultCode: Int? = null

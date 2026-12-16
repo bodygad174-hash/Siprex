@@ -17,13 +17,15 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "GeminiVisionSolver"
-private const val PRIMARY_TIMEOUT_MS = 14_000L
-private const val FALLBACK_TIMEOUT_MS = 20_000L
+private const val PRIMARY_TIMEOUT_MS = 45_000L
+private const val FALLBACK_TIMEOUT_MS = 45_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -42,7 +44,8 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 enum class UserAnswerCheck {
     NONE,
     CORRECT,
-    WRONG
+    WRONG,
+    UNKNOWN
 }
 
 data class ScreenScanResult(
@@ -71,7 +74,7 @@ class GeminiTrainingAssistant {
                 description = "true إذا كانت لوحة المفاتيح على الشاشة (soft keyboard / IME) مفتوحة حالياً."
             ),
             "traceCheck" to Schema.string(
-                description = "تحقق داخلي فائق الاختصار (لا يُعرض): سطر واحد فقط يحسب كل جزء بالترتيب ويدمج النتيجة النهائية كاملة (مثال: \"Alex\"+\"_\"+9=Alex_9)."
+                description = "تحقق داخلي دقيق (لا يُعرض): تتبّع كل سطر ومتغير وحلقة ودالة slice/substring/push/pop وحالة الأحرف وكل عملية حسابية أو منطقية خطوة بخطوة ثم ادمج النتيجة النهائية كاملة بدون اختصار (مثال: \"Alex\" + \"_\" + (15-6) = \"Alex_9\")."
             ),
             "userAnswerCheck" to Schema.string(
                 description = "حالة اختيار أو إدخال الطالب مقارنة بالإجابة الصحيحة للسؤال النشط: NONE إذا لم يختر/يكتب بعد، CORRECT إذا طابقت الإجابة الصحيحة، WRONG إذا اختار/كتب إجابة خاطئة."
@@ -129,7 +132,7 @@ class GeminiTrainingAssistant {
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = screenSchema
-                maxOutputTokens = 4096
+                maxOutputTokens = 8192
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -137,8 +140,8 @@ class GeminiTrainingAssistant {
         )
 
     private val primaryVisionModel by lazy {
-        // gemini-4-hydrogen (LOW): النموذج الأساسي الأدق الذي يعطي إجابات صحيحة مع سرعة عالية
-        createVisionModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+        // gemini-4-hydrogen (MEDIUM): تفكير أعمق لتحقيق أعلى دقة ممكنة في تتبّع الكود والأسئلة المتجاورة
+        createVisionModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.MEDIUM)
     }
 
     private val fallbackVisionModel by lazy {
@@ -161,24 +164,42 @@ class GeminiTrainingAssistant {
         return false
     }
 
+    internal suspend fun <T> executeWithRetryAndFallback(
+        maxPrimaryAttempts: Int = 2,
+        baseRetryDelayMs: Long = 800L,
+        primaryCall: suspend () -> T,
+        fallbackCall: suspend () -> T,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        isTransient: (Exception) -> Boolean = ::isTransientAiFailure
+    ): T {
+        for (attempt in 0 until maxPrimaryAttempts) {
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) { primaryCall() }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary vision model timed out (attempt ${attempt + 1}/$maxPrimaryAttempts)", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransient(e)) {
+                    throw e
+                }
+                Log.w(TAG, "Primary vision model transient error (attempt ${attempt + 1}/$maxPrimaryAttempts)", e)
+            }
+            if (attempt < maxPrimaryAttempts - 1) {
+                val backoffMs = baseRetryDelayMs * (1L shl attempt)
+                delayFn(backoffMs)
+            }
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { fallbackCall() }
+    }
+
     private suspend fun <T> runWithFallback(
         block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryVisionModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary vision model timed out; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary vision model hit transient error; falling back", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackVisionModel) }
-    }
+    ): T = executeWithRetryAndFallback(
+        primaryCall = { block(primaryVisionModel) },
+        fallbackCall = { block(fallbackVisionModel) }
+    )
 
     suspend fun analyzeScreen(
         screenshot: Bitmap,
@@ -208,26 +229,47 @@ class GeminiTrainingAssistant {
             buffer.toString()
         }.trim()
 
-        if (rawResponse.isBlank()) {
-            return ScreenScanResult(false, false, false, UserAnswerCheck.NONE, "", emptyList(), "")
+        return parseScreenScanResponse(rawResponse)
+    }
+
+    internal fun parseScreenScanResponse(rawResponse: String): ScreenScanResult {
+        val trimmed = rawResponse.trim()
+        if (trimmed.isBlank()) {
+            return ScreenScanResult(false, false, false, UserAnswerCheck.UNKNOWN, "", emptyList(), "")
         }
 
-        val jsonString = if (rawResponse.startsWith("{")) {
-            rawResponse
+        val jsonString = if (trimmed.startsWith("{")) {
+            trimmed
         } else {
-            val start = rawResponse.indexOf('{')
-            val end = rawResponse.lastIndexOf('}')
-            if (start in 0 until end) rawResponse.substring(start, end + 1) else rawResponse
+            val start = trimmed.indexOf('{')
+            val end = trimmed.lastIndexOf('}')
+            if (start in 0 until end) trimmed.substring(start, end + 1) else trimmed
         }
 
-        val json = JSONObject(jsonString)
+        val json = try {
+            JSONObject(jsonString)
+        } catch (e: JSONException) {
+            Log.w(TAG, "Invalid JSON from vision model — returning safe UNKNOWN result", e)
+            return ScreenScanResult(
+                hasProgrammingQuestion = false,
+                isKeyboardOpen = false,
+                isCurrentQuestionAnswered = false,
+                userAnswerCheck = UserAnswerCheck.UNKNOWN,
+                detectedUserInput = "",
+                answers = emptyList(),
+                questionFingerprint = ""
+            )
+        }
+
         val isKeyboardOpen = json.optBoolean("isKeyboardOpen", false)
         val isAnswered = json.optBoolean("isCurrentQuestionAnswered", false)
         val rawCheck = json.optString("userAnswerCheck", "NONE").trim().uppercase()
         val answerCheck = when (rawCheck) {
             "CORRECT" -> UserAnswerCheck.CORRECT
             "WRONG" -> UserAnswerCheck.WRONG
-            else -> if (isAnswered) UserAnswerCheck.CORRECT else UserAnswerCheck.NONE
+            "UNKNOWN" -> UserAnswerCheck.UNKNOWN
+            "NONE" -> if (isAnswered) UserAnswerCheck.UNKNOWN else UserAnswerCheck.NONE
+            else -> if (isAnswered) UserAnswerCheck.UNKNOWN else UserAnswerCheck.NONE
         }
         val rawUserInput = if (json.isNull("detectedUserInput")) "" else json.optString("detectedUserInput", "").trim()
         val detectedUserInput = if (rawUserInput == "null") "" else rawUserInput
@@ -261,7 +303,7 @@ class GeminiTrainingAssistant {
                     parsed.add(
                         OrderedBubbleAnswer(
                             number = number,
-                            shortText = shortText.ifEmpty { copyValue?.take(16) ?: "" },
+                            shortText = shortText.ifEmpty { copyValue ?: "" },
                             codeSnippet = if (isManual) copyValue else null,
                             isManualInput = isManual,
                             copyValue = copyValue ?: shortText
@@ -272,9 +314,9 @@ class GeminiTrainingAssistant {
         }
 
         return ScreenScanResult(
-            hasProgrammingQuestion = hasQuestion && (parsed.isNotEmpty() || answerCheck != UserAnswerCheck.NONE),
+            hasProgrammingQuestion = hasQuestion && (parsed.isNotEmpty() || answerCheck == UserAnswerCheck.CORRECT || answerCheck == UserAnswerCheck.WRONG),
             isKeyboardOpen = false,
-            isCurrentQuestionAnswered = isAnswered || answerCheck != UserAnswerCheck.NONE,
+            isCurrentQuestionAnswered = isAnswered || answerCheck == UserAnswerCheck.CORRECT || answerCheck == UserAnswerCheck.WRONG,
             userAnswerCheck = answerCheck,
             detectedUserInput = detectedUserInput,
             answers = parsed.sortedBy { it.number },

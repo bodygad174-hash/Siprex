@@ -135,8 +135,13 @@ class FloatingBubbleService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
-            startScreenWatchingIfPermitted()
+        if (scanJob?.isActive != true) {
+            if (ScreenCaptureHolder.hasPermission) {
+                startScreenWatchingIfPermitted()
+            } else {
+                BubbleStateBus.setAutoWatchActive(false)
+                BubbleStateBus.setDiagnosticStatus("يلزم إعادة منح إذن قراءة الشاشة")
+            }
         }
         return START_STICKY
     }
@@ -412,6 +417,10 @@ class FloatingBubbleService : Service() {
 
                         if (isLockedOnQuestion) {
                             when {
+                                result.userAnswerCheck == UserAnswerCheck.UNKNOWN -> {
+                                    // نتيجة غير مؤكدة — لا نخفي السؤال ولا نعتبره صحيحاً بالخطأ
+                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                                }
                                 !result.hasProgrammingQuestion && result.answers.isEmpty() && result.userAnswerCheck == UserAnswerCheck.NONE -> {
                                     clearQuestionLock()
                                     BubbleStateBus.hideForNoQuestion()
@@ -441,8 +450,8 @@ class FloatingBubbleService : Service() {
                                     lockAndShowAnswer(fp, result.answers)
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
-                                fp.isNotBlank() && fp != lockedQuestionFingerprint && result.answers.size >= lockedAnswerCount && result.answers.isNotEmpty() -> {
-                                    // سؤال جديد — عرض الإجابة الجديدة فوراً بدون أي تأخير إضافي
+                                fp.isNotBlank() && fp != lockedQuestionFingerprint && result.answers.isNotEmpty() && fp != dismissedFingerprint -> {
+                                    // سؤال جديد (سواء سؤال واحد أو سؤالان) — عرض الإجابة الجديدة فوراً
                                     lockAndShowAnswer(fp, result.answers)
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
@@ -464,23 +473,23 @@ class FloatingBubbleService : Service() {
                             BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
                         }
                     } catch (e: TimeoutCancellationException) {
-                        Log.w(TAG, "Screen analysis timed out — silently retrying", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                        Log.w(TAG, "Screen analysis timed out — exponentially backing off", e)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
                         lastAnalyzedFrameHash = 0L
                         pendingFrameHash = 0L
                         BubbleStateBus.hideForNoQuestion()
                         BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
-                        nextDelayMs = (1_000L + consecutiveErrors * 500L).coerceAtMost(3_500L)
+                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.e(TAG, "Screen analysis transient error — silently retrying", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                        Log.e(TAG, "Screen analysis transient error — exponentially backing off", e)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
                         lastAnalyzedFrameHash = 0L
                         pendingFrameHash = 0L
                         BubbleStateBus.hideForNoQuestion()
                         BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
-                        nextDelayMs = (1_200L + consecutiveErrors * 600L).coerceAtMost(4_000L)
+                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                     } finally {
                         bitmapCopy.recycle()
                     }
@@ -632,8 +641,9 @@ class FloatingBubbleService : Service() {
         val pillText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(cairoTypeface, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            maxLines = 6
+            ellipsize = null
+            maxWidth = dp(260)
             includeFontPadding = false
             setTextColor(Color.WHITE)
             visibility = View.GONE
@@ -752,11 +762,16 @@ class FloatingBubbleService : Service() {
         when (state.displayMode) {
             BubbleDisplayMode.HIDDEN -> {
                 root.animate().cancel()
+                root.alpha = 1f
+                root.scaleX = 1f
+                root.scaleY = 1f
                 root.visibility = View.GONE
             }
 
             BubbleDisplayMode.CAPTURE_FLASH -> {
                 // الخطوة 1: أيقونة الروبوت الدائرية فقط (#0A0E1A + إطار #00F0FF) مع نبضة خفيفة
+                root.animate().cancel()
+                root.alpha = 1f
                 root.visibility = View.VISIBLE
                 root.setPadding(dp(2), dp(2), dp(2), dp(2))
                 root.background = GradientDrawable().apply {
@@ -769,14 +784,12 @@ class FloatingBubbleService : Service() {
                 pillText.visibility = View.GONE
                 close.visibility = View.GONE
 
-                root.animate().cancel()
-                root.scaleX = 0.88f
-                root.scaleY = 0.88f
+                root.scaleX = 0.92f
+                root.scaleY = 0.92f
                 root.animate()
-                    .scaleX(1.06f)
-                    .scaleY(1.06f)
+                    .scaleX(1.04f)
+                    .scaleY(1.04f)
                     .setDuration(140)
-                    .setInterpolator(OvershootInterpolator(2.0f))
                     .withEndAction {
                         root.animate()
                             .scaleX(1f)
@@ -804,12 +817,15 @@ class FloatingBubbleService : Service() {
                 val closeBg = if (isDark) Color.parseColor("#172947") else Color.parseColor("#E2E8F0")
                 val closeText = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
 
-                val wasHidden = root.visibility != View.VISIBLE
+                root.animate().cancel()
+                root.alpha = 1f
+                root.scaleX = 1f
+                root.scaleY = 1f
                 root.visibility = View.VISIBLE
                 root.setPadding(dp(8), dp(5), dp(6), dp(5))
                 root.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(99).toFloat()
+                    cornerRadius = dp(if (state.shortAnswerText.length > 26) 18 else 99).toFloat()
                     setColor(bgColor)
                     setStroke(dp(2), strokeColor)
                 }
@@ -826,20 +842,6 @@ class FloatingBubbleService : Service() {
                 }
                 close.setTextColor(closeText)
                 close.visibility = View.VISIBLE
-
-                // حركة ظهور ناعمة فقط عند الانتقال من الإخفاء — بدون أي قفز أو اهتزاز
-                if (wasHidden && lastUpdateTick != state.updateTick) {
-                    root.animate().cancel()
-                    root.alpha = 0f
-                    root.scaleX = 0.96f
-                    root.scaleY = 0.96f
-                    root.animate()
-                        .alpha(1f)
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(140)
-                        .start()
-                }
             }
             BubbleDisplayMode.WRONG_ALERT -> {
                 // تنبيه مدمج فقط عند اختيار/كتابة إجابة خاطئة
@@ -933,15 +935,25 @@ class FloatingBubbleService : Service() {
         private const val CHANNEL_ID = "tofas_bubble_watcher_channel"
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
-        private const val CAPTURE_FLASH_MS = 280L
-        private const val STABILITY_DEBOUNCE_MS = 180L
-        private const val STABILITY_CHECK_STEP_MS = 60L
-        private const val SCAN_INTERVAL_IDLE_MS = 120L
-        private const val SCAN_INTERVAL_SHOWN_MS = 450L
-        private const val SCAN_INTERVAL_UNCHANGED_MS = 100L
-        private const val SCAN_INTERVAL_KEYBOARD_MS = 450L
-        private const val FRAME_CAPTURE_THROTTLE_MS = 150L
-        private const val MAX_CAPTURE_WIDTH = 720
+        private const val CAPTURE_FLASH_MS = 300L
+        private const val STABILITY_DEBOUNCE_MS = 500L
+        private const val STABILITY_CHECK_STEP_MS = 200L
+        private const val SCAN_INTERVAL_IDLE_MS = 600L
+        private const val SCAN_INTERVAL_SHOWN_MS = 1_500L
+        private const val SCAN_INTERVAL_UNCHANGED_MS = 450L
+        private const val SCAN_INTERVAL_KEYBOARD_MS = 800L
+        private const val FRAME_CAPTURE_THROTTLE_MS = 500L
+        private const val MAX_CAPTURE_WIDTH = 1080
+
+        internal fun computeExponentialBackoffMs(
+            attempt: Int,
+            baseMs: Long = 1_000L,
+            maxMs: Long = 32_000L
+        ): Long {
+            val safeAttempt = attempt.coerceAtLeast(1)
+            val multiplier = 1L shl (safeAttempt - 1).coerceAtMost(6)
+            return (baseMs * multiplier).coerceAtMost(maxMs)
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, FloatingBubbleService::class.java)

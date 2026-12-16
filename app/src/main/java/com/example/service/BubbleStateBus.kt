@@ -195,34 +195,27 @@ object BubbleStateBus {
         val manualMode: Boolean
 
         if (answers.size > 1) {
-            // عرض جميع الأسئلة المتجاورة بصيغة موحّدة ونظيفة: "س1 24 | س2 4"
-            conciseDisplay = answers.take(4).joinToString(" | ") { ans ->
+            // عرض جميع الأسئلة بدون حد أقصى (4) أو اقتطاع، بصيغة موحّدة ونظيفة: "س1 24 | س2 4"
+            val formattedItems = answers.map { ans ->
                 val raw = if (ans.isManualInput || !ans.codeSnippet.isNullOrBlank()) {
-                    ans.copyValue?.takeIf { it.isNotBlank() } ?: ans.codeSnippet?.takeIf { it.isNotBlank() } ?: ans.shortText
+                    ans.copyValue?.takeIf { it.isNotBlank() }
+                        ?: ans.codeSnippet?.takeIf { it.isNotBlank() }
+                        ?: ans.shortText
                 } else {
                     ans.shortText
                 }
                 val clean = sanitizeAnswerValue(raw)
-                val preview = if (clean.length > 14) clean.take(13) + "…" else clean
-                "س${ans.number} $preview"
+                "س${ans.number} $clean"
             }
-            payloadToCopy = if (hasManualInput) {
-                sanitizeAnswerValue(
-                    first.copyValue?.takeIf { it.isNotBlank() }
-                        ?: first.codeSnippet?.takeIf { it.isNotBlank() }
-                        ?: first.shortText
-                )
-            } else {
-                conciseDisplay
-            }
+            conciseDisplay = formattedItems.joinToString(" | ")
+            payloadToCopy = conciseDisplay
             manualMode = hasManualInput
         } else if (hasManualInput) {
             val rawCopy = first.copyValue?.takeIf { it.isNotBlank() }
                 ?: first.codeSnippet?.takeIf { it.isNotBlank() }
                 ?: first.shortText
             val cleanValue = sanitizeAnswerValue(rawCopy)
-            val preview = if (cleanValue.length > 16) cleanValue.take(15) + "…" else cleanValue
-            conciseDisplay = "س${first.number} $preview"
+            conciseDisplay = "س${first.number} $cleanValue"
             payloadToCopy = cleanValue
             manualMode = true
         } else {
@@ -250,10 +243,10 @@ object BubbleStateBus {
     }
 
     /**
-     * تنظيف القيمة الفعلية للإجابة مع إزالة بادئات الاختيارات والنقاط العشوائية (مثل "3 • 60" أو "3. 60" أو "الاختيار 3 (60)")
-     * مع الحفاظ التام على حالة الأحرف والرموز الأصلية مثل "Cairo_7".
+     * تنظيف القيمة الفعلية للإجابة مع إزالة بادئات الاختيارات الواضحة فقط (مثل "3 • 60" أو "3. 60" أو "الاختيار 3 (60)")
+     * مع الحفاظ الكامل على الأعداد العشرية (مثل "3.60") والطول الكامل وحالة الأحرف والرموز الأصلية.
      */
-    private fun sanitizeAnswerValue(raw: String): String {
+    internal fun sanitizeAnswerValue(raw: String): String {
         var value = raw
             .replace("\n", " ")
             .replace(Regex("\\s+"), " ")
@@ -270,21 +263,17 @@ object BubbleStateBus {
             ""
         )
 
-        // إزالة رقم اختيار متبوع بفاصل مثل "3 • 60" أو "3. 60" أو "3) 60" أو "3 - 60" أو "B • true"
+        // إزالة رقم اختيار متبوع بفاصل صريح فقط مثل "3 • 60" أو "3. 60" أو "3) 60" أو "3 - 60" أو "B • true"
+        // (مع عدم المساس بالأعداد العشرية الحقيقية مثل "3.60" أو "1.25")
         value = value.replace(Regex("^[1-9A-Da-d]\\s*[•\\-:)\\]]\\s*"), "")
         value = value.replace(Regex("^[1-9A-Da-d]\\.\\s+"), "")
-
-        // إزالة حالة دمج رقم الاختيار بنقطة مع عدد صحيح من خانتين أو أكثر مثل "3.60" → "60"
-        Regex("^[1-6]\\.(\\d{2,})$").find(value)?.let { match ->
-            value = match.groupValues[1]
-        }
 
         // إزالة أقواس خارجية متبقية فقط إن كانت تحيط بكل القيمة
         if (value.startsWith("(") && value.endsWith(")") && value.length > 2) {
             value = value.substring(1, value.length - 1).trim()
         }
 
-        return value.trim().take(24)
+        return value.trim()
     }
 
     /**
