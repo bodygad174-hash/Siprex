@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        BubbleStateBus.initFromPrefs(this)
         enableEdgeToEdge()
         setContent {
             TofasAssistantApp()

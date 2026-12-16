@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,7 +77,33 @@ object BubbleStateBus {
     private val _state = MutableStateFlow(BubbleState())
     val state: StateFlow<BubbleState> = _state.asStateFlow()
 
+    @Volatile
+    private var appContext: Context? = null
+
+    fun initFromPrefs(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        val savedDark = SessionPreferences.loadDarkTheme(ctx)
+        val savedHours = SessionPreferences.loadSessionDurationHours(ctx)
+        val savedEndsAt = SessionPreferences.loadActiveSessionEndsAtMillis(ctx)
+        val savedMonitoring = SessionPreferences.loadMonitoringActive(ctx) && savedEndsAt != null
+        _state.update {
+            it.copy(
+                isDarkTheme = savedDark,
+                sessionDurationHours = savedHours,
+                sessionEndsAtMillis = savedEndsAt ?: it.sessionEndsAtMillis,
+                isAutoWatchActive = if (it.isServiceRunning) it.isAutoWatchActive else savedMonitoring
+            )
+        }
+    }
+
     fun setServiceRunning(running: Boolean) {
+        appContext?.let { ctx ->
+            SessionPreferences.saveMonitoringActive(ctx, running && _state.value.isAutoWatchActive)
+            if (!running) {
+                SessionPreferences.saveSessionEndsAtMillis(ctx, null)
+            }
+        }
         _state.update {
             it.copy(
                 isServiceRunning = running,
@@ -89,15 +116,18 @@ object BubbleStateBus {
     }
 
     fun setAutoWatchActive(active: Boolean) {
+        appContext?.let { SessionPreferences.saveMonitoringActive(it, active) }
         _state.update { it.copy(isAutoWatchActive = active) }
     }
 
     fun setSessionDurationHours(hours: Int) {
         val normalized = if (hours == 48) 48 else 24
+        appContext?.let { SessionPreferences.saveSessionDurationHours(it, normalized) }
         _state.update { it.copy(sessionDurationHours = normalized) }
     }
 
     fun setSessionEndsAtMillis(endsAtMillis: Long?) {
+        appContext?.let { SessionPreferences.saveSessionEndsAtMillis(it, endsAtMillis) }
         _state.update { it.copy(sessionEndsAtMillis = endsAtMillis) }
     }
 
@@ -110,6 +140,7 @@ object BubbleStateBus {
     }
 
     fun setDarkTheme(isDark: Boolean) {
+        appContext?.let { SessionPreferences.saveDarkTheme(it, isDark) }
         _state.update { it.copy(isDarkTheme = isDark) }
     }
 
@@ -163,14 +194,28 @@ object BubbleStateBus {
         val payloadToCopy: String
         val manualMode: Boolean
 
-        if (answers.size > 1 && !hasManualInput) {
-            // عرض جميع الأسئلة المتجاورة بصيغة نظيفة: "س1 60 | س2 Cairo_7"
+        if (answers.size > 1) {
+            // عرض جميع الأسئلة المتجاورة بصيغة موحّدة ونظيفة: "س1 24 | س2 4"
             conciseDisplay = answers.take(4).joinToString(" | ") { ans ->
-                val clean = sanitizeAnswerValue(ans.shortText)
-                "س${ans.number} $clean"
+                val raw = if (ans.isManualInput || !ans.codeSnippet.isNullOrBlank()) {
+                    ans.copyValue?.takeIf { it.isNotBlank() } ?: ans.codeSnippet?.takeIf { it.isNotBlank() } ?: ans.shortText
+                } else {
+                    ans.shortText
+                }
+                val clean = sanitizeAnswerValue(raw)
+                val preview = if (clean.length > 14) clean.take(13) + "…" else clean
+                "س${ans.number} $preview"
             }
-            payloadToCopy = conciseDisplay
-            manualMode = false
+            payloadToCopy = if (hasManualInput) {
+                sanitizeAnswerValue(
+                    first.copyValue?.takeIf { it.isNotBlank() }
+                        ?: first.codeSnippet?.takeIf { it.isNotBlank() }
+                        ?: first.shortText
+                )
+            } else {
+                conciseDisplay
+            }
+            manualMode = hasManualInput
         } else if (hasManualInput) {
             val rawCopy = first.copyValue?.takeIf { it.isNotBlank() }
                 ?: first.codeSnippet?.takeIf { it.isNotBlank() }

@@ -116,6 +116,7 @@ class FloatingBubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        BubbleStateBus.initFromPrefs(this)
         startForegroundNotification()
         if (!Settings.canDrawOverlays(this)) {
             BubbleStateBus.setServiceRunning(false)
@@ -134,7 +135,7 @@ class FloatingBubbleService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (scanJob == null && ScreenCaptureHolder.hasPermission) {
+        if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
             startScreenWatchingIfPermitted()
         }
         return START_STICKY
@@ -143,7 +144,7 @@ class FloatingBubbleService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // إبقاء الخدمة الأمامية ومشاركة الشاشة شغالين عند مسح التطبيق من التطبيقات المفتوحة (Recents)
         startForegroundNotification()
-        if (scanJob == null && ScreenCaptureHolder.hasPermission) {
+        if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
             startScreenWatchingIfPermitted()
         }
         super.onTaskRemoved(rootIntent)
@@ -317,7 +318,8 @@ class FloatingBubbleService : Service() {
             virtualDisplay = display
 
             val sessionHours = BubbleStateBus.state.value.sessionDurationHours
-            val sessionEndsAtMillis = System.currentTimeMillis() + sessionHours * 3_600_000L
+            val sessionEndsAtMillis = SessionPreferences.loadActiveSessionEndsAtMillis(this)
+                ?: (System.currentTimeMillis() + sessionHours * 3_600_000L)
             BubbleStateBus.setAutoWatchActive(true)
             BubbleStateBus.setSessionEndsAtMillis(sessionEndsAtMillis)
             BubbleStateBus.hideForNoQuestion()
@@ -377,21 +379,10 @@ class FloatingBubbleService : Service() {
                     }
 
                     var nextDelayMs = SCAN_INTERVAL_IDLE_MS
-                    var flashJob: Job? = null
                     try {
                         val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty()
 
-                        // الخطوة 1: وميض أيقونة الروبوت السريع (~0.35 ثانية) بالتوازي مع بدء الحل مباشرة بدون أي انتظار إضافي
-                        if (!isLockedOnQuestion && !keyboardPaused && !BubbleStateBus.state.value.isQuestionVisible) {
-                            flashJob = serviceScope.launch {
-                                BubbleStateBus.showCaptureFlash()
-                                delay(CAPTURE_FLASH_MS)
-                                if (BubbleStateBus.state.value.displayMode == BubbleDisplayMode.CAPTURE_FLASH) {
-                                    BubbleStateBus.hideForNoQuestion()
-                                }
-                            }
-                        }
-
+                        // إبقاء الفقاعة مخفية تماماً أثناء الفحص العادي لمنع القفز والظهور/الاختفاء المتكرر على الشاشة
                         BubbleStateBus.setSyncing()
                         BubbleStateBus.setDiagnosticStatus(
                             if (isLockedOnQuestion) "جارٍ التحقق الصامت..." else "جارٍ الفحص..."
@@ -399,7 +390,6 @@ class FloatingBubbleService : Service() {
 
                         val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
                         val result = geminiSolver.analyzeScreen(bitmapCopy, activeQuestionHint = activeHint)
-                        flashJob?.cancel()
                         consecutiveErrors = 0
                         lastAnalyzedFrameHash = currentHash
 
@@ -492,7 +482,6 @@ class FloatingBubbleService : Service() {
                         BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
                         nextDelayMs = (1_200L + consecutiveErrors * 600L).coerceAtMost(4_000L)
                     } finally {
-                        flashJob?.cancel()
                         bitmapCopy.recycle()
                     }
                     delay(nextDelayMs)
@@ -799,43 +788,56 @@ class FloatingBubbleService : Service() {
             }
 
             BubbleDisplayMode.ANSWER -> {
-                // الخطوة 2: شارة مدمجة فيها النتيجة المختصرة فقط (أو "نسخ: ...") بدون ضوضاء
+                // إظهار هادئ وثابت لشارة النتيجة المختصرة مع تخصيص الألوان حسب المظهر الداكن/الفاتح
+                val isDark = state.isDarkTheme
+                val bgColor = if (isDark) Color.parseColor("#0A0E1A") else Color.parseColor("#FFFFFF")
+                val strokeColor = when {
+                    state.isManualInputMode -> Color.parseColor("#00C8E6")
+                    isDark -> Color.parseColor("#00F0FF")
+                    else -> Color.parseColor("#1557B0")
+                }
+                val textColor = when {
+                    state.isManualInputMode && isDark -> Color.parseColor("#00F0FF")
+                    isDark -> Color.parseColor("#F8FAFC")
+                    else -> Color.parseColor("#0F172A")
+                }
+                val closeBg = if (isDark) Color.parseColor("#172947") else Color.parseColor("#E2E8F0")
+                val closeText = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+
+                val wasHidden = root.visibility != View.VISIBLE
                 root.visibility = View.VISIBLE
                 root.setPadding(dp(8), dp(5), dp(6), dp(5))
                 root.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(99).toFloat()
-                    setColor(Color.parseColor("#0A0E1A"))
-                    setStroke(
-                        dp(2),
-                        if (state.isManualInputMode) Color.parseColor("#00F0FF") else Color.parseColor("#1557B0")
-                    )
+                    setColor(bgColor)
+                    setStroke(dp(2), strokeColor)
                 }
                 iconBox.layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
                 icon.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
 
                 pillText.text = state.shortAnswerText
-                pillText.setTextColor(
-                    if (state.isManualInputMode) Color.parseColor("#00F0FF") else Color.WHITE
-                )
+                pillText.setTextColor(textColor)
                 pillText.visibility = View.VISIBLE
 
                 close.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#172947"))
+                    setColor(closeBg)
                 }
-                close.setTextColor(Color.parseColor("#94A3B8"))
+                close.setTextColor(closeText)
                 close.visibility = View.VISIBLE
 
-                if (lastUpdateTick != state.updateTick) {
+                // حركة ظهور ناعمة فقط عند الانتقال من الإخفاء — بدون أي قفز أو اهتزاز
+                if (wasHidden && lastUpdateTick != state.updateTick) {
                     root.animate().cancel()
-                    root.scaleX = 0.92f
-                    root.scaleY = 0.92f
+                    root.alpha = 0f
+                    root.scaleX = 0.96f
+                    root.scaleY = 0.96f
                     root.animate()
+                        .alpha(1f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(180)
-                        .setInterpolator(OvershootInterpolator(1.6f))
+                        .setDuration(140)
                         .start()
                 }
             }
@@ -931,14 +933,14 @@ class FloatingBubbleService : Service() {
         private const val CHANNEL_ID = "tofas_bubble_watcher_channel"
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
-        private const val CAPTURE_FLASH_MS = 200L
-        private const val STABILITY_DEBOUNCE_MS = 80L
-        private const val STABILITY_CHECK_STEP_MS = 40L
-        private const val SCAN_INTERVAL_IDLE_MS = 80L
-        private const val SCAN_INTERVAL_SHOWN_MS = 350L
-        private const val SCAN_INTERVAL_UNCHANGED_MS = 80L
-        private const val SCAN_INTERVAL_KEYBOARD_MS = 400L
-        private const val FRAME_CAPTURE_THROTTLE_MS = 120L
+        private const val CAPTURE_FLASH_MS = 280L
+        private const val STABILITY_DEBOUNCE_MS = 180L
+        private const val STABILITY_CHECK_STEP_MS = 60L
+        private const val SCAN_INTERVAL_IDLE_MS = 120L
+        private const val SCAN_INTERVAL_SHOWN_MS = 450L
+        private const val SCAN_INTERVAL_UNCHANGED_MS = 100L
+        private const val SCAN_INTERVAL_KEYBOARD_MS = 450L
+        private const val FRAME_CAPTURE_THROTTLE_MS = 150L
         private const val MAX_CAPTURE_WIDTH = 720
 
         fun start(context: Context) {
