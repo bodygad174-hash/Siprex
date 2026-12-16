@@ -62,6 +62,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -94,8 +95,7 @@ class FloatingBubbleService : Service() {
     private var frameInitTimeoutJob: Job? = null
     @Volatile
     private var isStoppingCapture: Boolean = false
-    @Volatile
-    private var isStartingCapture: Boolean = false
+    private val isStartingCapture = AtomicBoolean(false)
     @Volatile
     private var hasReceivedFrameThisSession: Boolean = false
 
@@ -181,7 +181,7 @@ class FloatingBubbleService : Service() {
         if (activeEndsAt != null) {
             scheduleSessionExpiryWatcher(activeEndsAt)
         }
-        if (scanJob?.isActive != true && !isStartingCapture) {
+        if (scanJob?.isActive != true && !isStartingCapture.get()) {
             if (ScreenCaptureHolder.hasUsableConsent) {
                 startScreenWatchingIfPermitted()
             } else {
@@ -301,7 +301,7 @@ class FloatingBubbleService : Service() {
             .build()
 
         val shouldIncludeMediaProjectionType =
-            ScreenCaptureHolder.hasUsableConsent || mediaProjection != null || isStartingCapture
+            ScreenCaptureHolder.hasUsableConsent || mediaProjection != null || isStartingCapture.get()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val fgsType = if (shouldIncludeMediaProjectionType) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
@@ -328,11 +328,15 @@ class FloatingBubbleService : Service() {
 
     @SuppressLint("WrongConstant")
     private fun startScreenWatchingIfPermitted() {
-        if (isStartingCapture || (mediaProjection != null && scanJob?.isActive == true)) {
+        if (mediaProjection != null && scanJob?.isActive == true) {
+            return
+        }
+        if (!isStartingCapture.compareAndSet(false, true)) {
             return
         }
         val consent = ScreenCaptureHolder.consumeProjectionResult()
         if (consent == null) {
+            isStartingCapture.set(false)
             val hasActiveSession = SessionPreferences.loadActiveSessionEndsAtMillis(this) != null
             val status = resolveMissingConsentMessage(
                 consentState = ScreenCaptureHolder.consentState,
@@ -350,7 +354,15 @@ class FloatingBubbleService : Service() {
             return
         }
         val (code, data) = consent
-        isStartingCapture = true
+        // منع وراثة أي إطارات أو بصمات قديمة من جلسة سابقة
+        synchronized(frameLock) {
+            latestFrame?.recycle()
+            latestFrame = null
+        }
+        lastFrameCapturedAtMs = 0L
+        lastAnalyzedFrameHash = 0L
+        pendingFrameHash = 0L
+        pendingFrameStableSinceMs = 0L
         hasReceivedFrameThisSession = false
         BubbleStateBus.updateCaptureState(
             status = CapturePipelineStatus.INITIALIZING,
@@ -551,7 +563,11 @@ class FloatingBubbleService : Service() {
 
                     val bitmapCopy = synchronized(frameLock) {
                         latestFrame?.let { frame ->
-                            if (!frame.isRecycled) frame.copy(Bitmap.Config.ARGB_8888, false) else null
+                            try {
+                                if (!frame.isRecycled) frame.copy(Bitmap.Config.ARGB_8888, false) else null
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
                     }
 
@@ -939,7 +955,7 @@ class FloatingBubbleService : Service() {
             BubbleStateBus.hideForNoQuestion()
             updateNotification("تعذّر بدء قراءة الشاشة")
         } finally {
-            isStartingCapture = false
+            isStartingCapture.set(false)
         }
     }
 
@@ -1040,7 +1056,7 @@ class FloatingBubbleService : Service() {
             BubbleStateBus.hideForNoQuestion()
         } finally {
             isStoppingCapture = false
-            isStartingCapture = false
+            isStartingCapture.set(false)
         }
     }
 

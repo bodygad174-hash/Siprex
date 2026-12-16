@@ -212,10 +212,9 @@ private fun TofasAssistantApp() {
     }
 
     fun requestScreenCapturePermission() {
-        if (ScreenCaptureHolder.isConsentRequestInFlight) {
+        if (!ScreenCaptureHolder.tryBeginConsentRequest()) {
             return
         }
-        ScreenCaptureHolder.isConsentRequestInFlight = true
         val manager =
             context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

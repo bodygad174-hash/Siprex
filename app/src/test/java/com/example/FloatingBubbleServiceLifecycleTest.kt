@@ -212,4 +212,68 @@ class FloatingBubbleServiceLifecycleTest {
         )
         assertTrue(BubbleStateBus.state.value.lastStatusMessage.contains("لم تصل إطارات"))
     }
+
+    @Test
+    fun `ScreenCaptureHolder consumeProjectionResult is strictly atomic across 8 concurrent threads`() {
+        ScreenCaptureHolder.setProjectionResult(-1, Intent("single_use_token"))
+
+        val threadCount = 8
+        val startLatch = java.util.concurrent.CountDownLatch(1)
+        val doneLatch = java.util.concurrent.CountDownLatch(threadCount)
+        val winners = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threadCount)
+
+        repeat(threadCount) {
+            pool.execute {
+                try {
+                    startLatch.await()
+                    if (ScreenCaptureHolder.consumeProjectionResult() != null) {
+                        winners.incrementAndGet()
+                    }
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
+        }
+
+        startLatch.countDown()
+        assertTrue(doneLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        pool.shutdownNow()
+
+        assertEquals(1, winners.get())
+        assertEquals(com.example.service.CaptureConsentState.CONSUMED, ScreenCaptureHolder.consentState)
+        assertFalse(ScreenCaptureHolder.hasUsableConsent)
+        assertEquals(null, ScreenCaptureHolder.consumeProjectionResult())
+    }
+
+    @Test
+    fun `ScreenCaptureHolder tryBeginConsentRequest allows only one concurrent launch`() {
+        ScreenCaptureHolder.clear()
+
+        val threadCount = 6
+        val startLatch = java.util.concurrent.CountDownLatch(1)
+        val doneLatch = java.util.concurrent.CountDownLatch(threadCount)
+        val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threadCount)
+
+        repeat(threadCount) {
+            pool.execute {
+                try {
+                    startLatch.await()
+                    if (ScreenCaptureHolder.tryBeginConsentRequest()) {
+                        accepted.incrementAndGet()
+                    }
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
+        }
+
+        startLatch.countDown()
+        assertTrue(doneLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        pool.shutdownNow()
+
+        assertEquals(1, accepted.get())
+        assertTrue(ScreenCaptureHolder.isConsentRequestInFlight)
+    }
 }

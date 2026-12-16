@@ -1145,4 +1145,47 @@ class AssistantRegressionTest {
         assertEquals(BubbleDisplayMode.ANSWER_READY, current.displayMode)
         assertEquals("الحل: س1 NEW_42", current.shortAnswerText)
     }
+
+    // 28: Post-fix hardening — رفض جميع الاستدعاءات المتأخرة أو فارغة المعرّف لجميع انتقالات السؤال النشط
+    @Test
+    fun `stale and blank question callbacks cannot mutate or complete an active question`() {
+        BubbleStateBus.showQuestionDetected("q_active_100")
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "KEEP_ME")), "q_active_100")
+        val baseline = BubbleStateBus.state.value
+
+        listOf("q_old_99", "").forEach { badId ->
+            BubbleStateBus.markQuestionCompleted(badId)
+            BubbleStateBus.showError("خطأ قديم", badId)
+            BubbleStateBus.showWrongAnswerAlert("OLD", "OLD", false, "قديم", badId)
+            BubbleStateBus.hideAndMonitorAnswer(badId)
+            BubbleStateBus.showQuestionReadingSucceeded(badId)
+            BubbleStateBus.showSolving(badId)
+            BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "WRONG_OLD")), badId)
+        }
+
+        val after = BubbleStateBus.state.value
+        assertEquals(baseline.activeQuestionId, after.activeQuestionId)
+        assertEquals(baseline.displayMode, after.displayMode)
+        assertEquals(baseline.pipelinePhase, after.pipelinePhase)
+        assertEquals(baseline.shortAnswerText, after.shortAnswerText)
+        assertEquals(baseline.updateTick, after.updateTick)
+    }
+
+    // 29: Post-fix hardening — تشبّع تدفق الأحداث المرحلية يحافظ على أحدث حالة سليمة داخل StateFlow
+    @Test
+    fun `rapid event saturation keeps latest authoritative state in BubbleStateBus state`() {
+        repeat(100) { idx ->
+            val qId = "q_burst_$idx"
+            BubbleStateBus.showQuestionDetected(qId)
+            BubbleStateBus.showQuestionReadingSucceeded(qId)
+            BubbleStateBus.showSolving(qId)
+            BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "VAL_$idx")), qId)
+        }
+
+        val finalState = BubbleStateBus.state.value
+        assertEquals("q_burst_99", finalState.activeQuestionId)
+        assertEquals(BubbleDisplayMode.ANSWER_READY, finalState.displayMode)
+        assertEquals(PipelinePhase.SOLUTION_READY, finalState.pipelinePhase)
+        assertEquals("الحل: س1 VAL_99", finalState.shortAnswerText)
+    }
 }

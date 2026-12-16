@@ -105,18 +105,30 @@ data class BubbleState(
 }
 
 object BubbleStateBus {
+    // أحدث حالة مؤكدة دائماً للعرض النهائي بدون فقدان (Single Source of Truth)
     private val _state = MutableStateFlow(BubbleState())
     val state: StateFlow<BubbleState> = _state.asStateFlow()
 
-    // تدفق أحداث غير مضغوط (non-conflating) لضمان عدم تخطي أي مرحلة متتابعة عند تحديث الواجهة
+    // تدفق أحداث مرحلية سريعة (best-effort) بسعة 64:
+    // قد تُستبدل الأحداث الأقدم عند التشبّع (DROP_OLDEST) بينما تظل state محتفظة بأحدث حالة دائماً.
     private val _events = MutableSharedFlow<BubbleState>(
-        extraBufferCapacity = 32,
+        extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val events: SharedFlow<BubbleState> = _events.asSharedFlow()
 
     private fun emitStage(newState: BubbleState) {
         _events.tryEmit(newState)
+    }
+
+    /**
+     * تحقّق موحّد يمنع أي استدعاء متأخر أو فارغ المعرّف من تعديل أو إكمال سؤال نشط مختلف.
+     * يسمح بالانتقال الأولي عندما لا يوجد سؤال نشط حالياً.
+     */
+    private fun isMatchingActiveQuestion(currentActiveId: String, incomingQuestionId: String): Boolean {
+        if (currentActiveId.isBlank()) return true
+        if (incomingQuestionId.isBlank()) return false
+        return currentActiveId == incomingQuestionId
     }
 
     @Volatile
@@ -300,10 +312,7 @@ object BubbleStateBus {
     fun showQuestionReadingSucceeded(questionId: String) {
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -327,10 +336,7 @@ object BubbleStateBus {
     fun showSolving(questionId: String) {
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -409,10 +415,7 @@ object BubbleStateBus {
 
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -442,10 +445,7 @@ object BubbleStateBus {
     fun showError(message: String, questionId: String = "") {
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -529,10 +529,7 @@ object BubbleStateBus {
         }
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -559,10 +556,7 @@ object BubbleStateBus {
     fun hideAndMonitorAnswer(questionId: String = "") {
         var emitted: BubbleState? = null
         _state.update { current ->
-            if (questionId.isNotBlank() &&
-                current.activeQuestionId.isNotBlank() &&
-                current.activeQuestionId != questionId
-            ) {
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
                 return@update current
             }
             current.copy(
@@ -582,10 +576,14 @@ object BubbleStateBus {
 
     /**
      * إكمال السؤال داخلياً عند اكتشاف إجابة صحيحة — الفقاعة تظل مخفية تماماً بدون أي رسالة نجاح.
+     * يتحقق من تطابق معرّف السؤال النشط لمنع أي استدعاء متأخر من إكمال سؤال أحدث.
      */
     fun markQuestionCompleted(questionId: String = "") {
         var emitted: BubbleState? = null
         _state.update { current ->
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
+                return@update current
+            }
             current.copy(
                 displayMode = BubbleDisplayMode.HIDDEN,
                 pipelinePhase = PipelinePhase.COMPLETED,

@@ -28,34 +28,42 @@ enum class CapturePipelineStatus {
 
 /**
  * يحتفظ بتصريح MediaProjection الرسمي داخل الذاكرة أثناء حياة العملية الحالية فقط.
- * ملاحظة أمنية في Android 14+: لا يمكن حفظ رمز MediaProjection أو إعادة استخدامه بعد استهلاكه أو موت العملية.
+ * جميع القراءات والانتقالات محمية بقفل داخلي واحد (lock) بدون استدعاءات خارجية لمنع سباق الخيوط (Race Condition)
+ * والالتزام الصارم بقاعدة الاستخدام الواحد لرمز Android 14+.
  */
 object ScreenCaptureHolder {
-    @Volatile
-    var resultCode: Int? = null
-        private set
+    private val lock = Any()
 
-    @Volatile
-    var resultData: Intent? = null
-        private set
+    private var _resultCode: Int? = null
+    private var _resultData: Intent? = null
+    private var _consentState: CaptureConsentState = CaptureConsentState.MISSING
+    private var _pipelineStatus: CapturePipelineStatus = CapturePipelineStatus.IDLE
+    private var _isConsentRequestInFlight: Boolean = false
+    private var _lastErrorMessage: String? = null
 
-    @Volatile
-    var consentState: CaptureConsentState = CaptureConsentState.MISSING
-        private set
+    val resultCode: Int?
+        get() = synchronized(lock) { _resultCode }
 
-    @Volatile
-    var pipelineStatus: CapturePipelineStatus = CapturePipelineStatus.IDLE
-        private set
+    val resultData: Intent?
+        get() = synchronized(lock) { _resultData }
 
-    @Volatile
-    var isConsentRequestInFlight: Boolean = false
+    val consentState: CaptureConsentState
+        get() = synchronized(lock) { _consentState }
 
-    @Volatile
-    var lastErrorMessage: String? = null
-        private set
+    val pipelineStatus: CapturePipelineStatus
+        get() = synchronized(lock) { _pipelineStatus }
+
+    var isConsentRequestInFlight: Boolean
+        get() = synchronized(lock) { _isConsentRequestInFlight }
+        set(value) = synchronized(lock) { _isConsentRequestInFlight = value }
+
+    val lastErrorMessage: String?
+        get() = synchronized(lock) { _lastErrorMessage }
 
     val hasUsableConsent: Boolean
-        get() = consentState == CaptureConsentState.AVAILABLE && resultCode != null && resultData != null
+        get() = synchronized(lock) {
+            _consentState == CaptureConsentState.AVAILABLE && _resultCode != null && _resultData != null
+        }
 
     /**
      * متوافق مع الاستدعاءات السابقة: يشير فقط إلى توفر رمز موافقة صالح لم يُستهلك بعد في العملية الحالية.
@@ -63,60 +71,73 @@ object ScreenCaptureHolder {
     val hasPermission: Boolean
         get() = hasUsableConsent
 
-    fun setProjectionResult(code: Int, data: Intent?) {
-        isConsentRequestInFlight = false
-        if (data != null) {
-            resultCode = code
-            resultData = data
-            consentState = CaptureConsentState.AVAILABLE
-            lastErrorMessage = null
+    /**
+     * يحجز إطلاق نافذة موافقة النظام بشكل ذرّي لمنع فتح أكثر من نافذة موافقة عند الضغط السريع المتكرر.
+     */
+    fun tryBeginConsentRequest(): Boolean = synchronized(lock) {
+        if (_isConsentRequestInFlight) {
+            false
         } else {
-            resultCode = null
-            resultData = null
-            consentState = CaptureConsentState.MISSING
+            _isConsentRequestInFlight = true
+            true
+        }
+    }
+
+    fun setProjectionResult(code: Int, data: Intent?) = synchronized(lock) {
+        _isConsentRequestInFlight = false
+        if (data != null) {
+            _resultCode = code
+            _resultData = data
+            _consentState = CaptureConsentState.AVAILABLE
+            _lastErrorMessage = null
+        } else {
+            _resultCode = null
+            _resultData = null
+            _consentState = CaptureConsentState.MISSING
         }
     }
 
     /**
-     * استهلاك رمز الموافقة مرة واحدة فقط احترامًا لقيود Android 14+.
+     * استهلاك ذرّي (Atomic) لرمز الموافقة مرة واحدة فقط:
+     * يضمن ألا يحصل أكثر من خيط واحد على نفس رمز MediaProjection حتى عند التشغيل المتزامن.
      */
-    fun consumeProjectionResult(): Pair<Int, Intent>? {
-        val code = resultCode
-        val data = resultData
-        if (consentState != CaptureConsentState.AVAILABLE || code == null || data == null) {
+    fun consumeProjectionResult(): Pair<Int, Intent>? = synchronized(lock) {
+        val code = _resultCode
+        val data = _resultData
+        if (_consentState != CaptureConsentState.AVAILABLE || code == null || data == null) {
             return null
         }
-        consentState = CaptureConsentState.CONSUMED
-        resultCode = null
-        resultData = null
-        return code to data
+        _consentState = CaptureConsentState.CONSUMED
+        _resultCode = null
+        _resultData = null
+        code to data
     }
 
-    fun markConsumed() {
-        resultCode = null
-        resultData = null
-        consentState = CaptureConsentState.CONSUMED
+    fun markConsumed() = synchronized(lock) {
+        _resultCode = null
+        _resultData = null
+        _consentState = CaptureConsentState.CONSUMED
     }
 
-    fun markRevoked(errorMessage: String? = null) {
-        resultCode = null
-        resultData = null
-        consentState = CaptureConsentState.REVOKED
-        pipelineStatus = CapturePipelineStatus.STOPPED
-        lastErrorMessage = errorMessage
+    fun markRevoked(errorMessage: String? = null) = synchronized(lock) {
+        _resultCode = null
+        _resultData = null
+        _consentState = CaptureConsentState.REVOKED
+        _pipelineStatus = CapturePipelineStatus.STOPPED
+        _lastErrorMessage = errorMessage
     }
 
-    fun updatePipelineStatus(status: CapturePipelineStatus, errorMessage: String? = null) {
-        pipelineStatus = status
-        lastErrorMessage = errorMessage
+    fun updatePipelineStatus(status: CapturePipelineStatus, errorMessage: String? = null) = synchronized(lock) {
+        _pipelineStatus = status
+        _lastErrorMessage = errorMessage
     }
 
-    fun clear() {
-        resultCode = null
-        resultData = null
-        consentState = CaptureConsentState.MISSING
-        pipelineStatus = CapturePipelineStatus.IDLE
-        isConsentRequestInFlight = false
-        lastErrorMessage = null
+    fun clear() = synchronized(lock) {
+        _resultCode = null
+        _resultData = null
+        _consentState = CaptureConsentState.MISSING
+        _pipelineStatus = CapturePipelineStatus.IDLE
+        _isConsentRequestInFlight = false
+        _lastErrorMessage = null
     }
 }
