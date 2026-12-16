@@ -31,8 +31,10 @@ private const val DETECT_FALLBACK_TIMEOUT_MS = 11_000L
 private const val SOLVE_PRIMARY_TIMEOUT_MS = 12_000L
 private const val SOLVE_FALLBACK_TIMEOUT_MS = 15_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:408|429|503|504)\\b")
+private val MODEL_NOT_FOUND_HTTP_REGEX = Regex("\\b404\\b")
+private val AUTH_OR_PERM_HTTP_REGEX = Regex("\\b(?:401|403)\\b")
+private val BAD_REQUEST_HTTP_REGEX = Regex("\\b400\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -42,8 +44,28 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "timed out",
+    "timeout"
 )
+private val MODEL_UNAVAILABLE_PHRASES = listOf(
+    "not found",
+    "model not found",
+    "is not found for api version",
+    "no longer available",
+    "deprecated"
+)
+private val MODEL_CONFIG_ERROR_PHRASES = listOf(
+    "thinking",
+    "not supported",
+    "unsupported"
+)
+
+internal enum class AiFailureAction {
+    RETRY_THEN_FALLBACK,
+    IMMEDIATE_FALLBACK,
+    FAIL_FAST
+}
 
 enum class UserAnswerCheck {
     NONE,
@@ -325,19 +347,37 @@ class GeminiTrainingAssistant(
     private val fallbackSolveModel by lazy { createSolveModel(standardSolveDecision.fallback) }
     private val advancedSolveModel by lazy { createSolveModel(advancedSolveDecision.primary) }
 
-    internal fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
+    internal fun classifyAiFailure(e: Exception): AiFailureAction {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is java.io.IOException) {
+            return AiFailureAction.RETRY_THEN_FALLBACK
         }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+        val message = e.message.orEmpty().lowercase()
+        if ("app check" in message || AUTH_OR_PERM_HTTP_REGEX.containsMatchIn(message)) {
+            return AiFailureAction.FAIL_FAST
+        }
+        if (MODEL_NOT_FOUND_HTTP_REGEX.containsMatchIn(message) ||
+            MODEL_UNAVAILABLE_PHRASES.any { phrase -> phrase in message }
+        ) {
+            return AiFailureAction.IMMEDIATE_FALLBACK
+        }
+        if (BAD_REQUEST_HTTP_REGEX.containsMatchIn(message)) {
+            return if (MODEL_CONFIG_ERROR_PHRASES.any { phrase -> phrase in message }) {
+                AiFailureAction.IMMEDIATE_FALLBACK
+            } else {
+                AiFailureAction.FAIL_FAST
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return false
+        if (e is ServerException ||
+            TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        ) {
+            return AiFailureAction.RETRY_THEN_FALLBACK
+        }
+        return AiFailureAction.FAIL_FAST
+    }
+
+    internal fun isTransientAiFailure(e: Exception): Boolean {
+        return classifyAiFailure(e) == AiFailureAction.RETRY_THEN_FALLBACK
     }
 
     internal fun verifyUserAnswer(
@@ -383,29 +423,53 @@ class GeminiTrainingAssistant(
         primaryCall: suspend () -> T,
         fallbackCall: suspend () -> T,
         delayFn: suspend (Long) -> Unit = { delay(it) },
-        isTransient: (Exception) -> Boolean = ::isTransientAiFailure
+        isTransient: ((Exception) -> Boolean)? = null,
+        classifyFailure: (Exception) -> AiFailureAction = ::classifyAiFailure,
+        totalDeadlineMs: Long = (primaryTimeoutMs * maxPrimaryAttempts.coerceAtLeast(1)) + fallbackTimeoutMs + 2_000L
     ): T {
         val safeAttempts = maxPrimaryAttempts.coerceAtLeast(1)
+        val startedAtMs = System.currentTimeMillis()
         for (attempt in 0 until safeAttempts) {
+            val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+            val remainingBudgetMs = totalDeadlineMs - elapsedMs
+            if (remainingBudgetMs <= 0L) {
+                Log.w(TAG, "Total AI deadline exceeded before attempt ${attempt + 1} — trying fallback")
+                break
+            }
+            val attemptTimeoutMs = primaryTimeoutMs.coerceAtMost(remainingBudgetMs)
             try {
-                return withTimeout(primaryTimeoutMs) { primaryCall() }
+                return withTimeout(attemptTimeoutMs) { primaryCall() }
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 Log.w(TAG, "Primary model timed out (attempt ${attempt + 1}/$safeAttempts)", e)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!isTransient(e)) {
-                    throw e
+                val action = if (isTransient != null) {
+                    if (isTransient(e)) AiFailureAction.RETRY_THEN_FALLBACK else AiFailureAction.FAIL_FAST
+                } else {
+                    classifyFailure(e)
                 }
-                Log.w(TAG, "Primary model transient error (attempt ${attempt + 1}/$safeAttempts)", e)
+                when (action) {
+                    AiFailureAction.FAIL_FAST -> throw e
+                    AiFailureAction.IMMEDIATE_FALLBACK -> {
+                        Log.w(TAG, "Primary model unavailable/incompatible — switching immediately to fallback", e)
+                        break
+                    }
+                    AiFailureAction.RETRY_THEN_FALLBACK -> {
+                        Log.w(TAG, "Primary model transient error (attempt ${attempt + 1}/$safeAttempts)", e)
+                    }
+                }
             }
             if (attempt < safeAttempts - 1) {
-                val backoffMs = baseRetryDelayMs * (1L shl attempt)
+                val backoffMs = (baseRetryDelayMs * (1L shl attempt)).coerceAtMost(2_000L)
                 delayFn(backoffMs)
             }
         }
-        return withTimeout(fallbackTimeoutMs) { fallbackCall() }
+        val elapsedBeforeFallback = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+        val effectiveFallbackTimeout = (totalDeadlineMs - elapsedBeforeFallback)
+            .coerceIn(1L, fallbackTimeoutMs.coerceAtLeast(1L))
+        return withTimeout(effectiveFallbackTimeout) { fallbackCall() }
     }
 
     /**

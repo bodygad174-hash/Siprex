@@ -58,6 +58,12 @@ class FloatingBubbleServiceLifecycleTest {
         assertEquals(0L, SessionPreferences.loadRawSessionEndsAtMillis(context))
     }
 
+    private fun markServiceInitialized(service: FloatingBubbleService) {
+        val field = FloatingBubbleService::class.java.getDeclaredField("isServiceInitialized")
+        field.isAccessible = true
+        field.setBoolean(service, true)
+    }
+
     @Test
     fun `onStartCommand with active session and no MediaProjection token returns START_STICKY and requests renewed consent`() {
         val futureEndsAt = System.currentTimeMillis() + 3_600_000L
@@ -66,6 +72,7 @@ class FloatingBubbleServiceLifecycleTest {
 
         val controller = Robolectric.buildService(FloatingBubbleService::class.java)
         val service = controller.get()
+        markServiceInitialized(service)
         val result = service.onStartCommand(Intent(context, FloatingBubbleService::class.java), 0, 1)
 
         assertEquals(Service.START_STICKY, result)
@@ -191,6 +198,7 @@ class FloatingBubbleServiceLifecycleTest {
 
         val controller = Robolectric.buildService(FloatingBubbleService::class.java)
         val service = controller.get()
+        markServiceInitialized(service)
         val result = service.onStartCommand(Intent(context, FloatingBubbleService::class.java), 0, 1)
 
         assertEquals(Service.START_STICKY, result)
@@ -211,6 +219,25 @@ class FloatingBubbleServiceLifecycleTest {
             BubbleStateBus.state.value.captureStatus
         )
         assertTrue(BubbleStateBus.state.value.lastStatusMessage.contains("لم تصل إطارات"))
+    }
+
+    @Test
+    fun `onStartCommand rejects startup and calls stopSelf when service initialization failed`() {
+        val futureEndsAt = System.currentTimeMillis() + 3_600_000L
+        SessionPreferences.saveSessionEndsAtMillis(context, futureEndsAt)
+        SessionPreferences.saveMonitoringActive(context, true)
+        ScreenCaptureHolder.setProjectionResult(-1, Intent("valid_token"))
+
+        val controller = Robolectric.buildService(FloatingBubbleService::class.java)
+        val service = controller.get()
+        // لم يتم ضبط isServiceInitialized = true (يحاكي فشل onCreate عند غياب إذن الظهور أو WindowManager)
+        val result = service.onStartCommand(Intent(context, FloatingBubbleService::class.java), 0, 1)
+
+        assertEquals(Service.START_NOT_STICKY, result)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertFalse(BubbleStateBus.state.value.isServiceRunning)
+        // يجب عدم استهلاك الرمز إذا فشلت تهيئة الخدمة
+        assertTrue(ScreenCaptureHolder.hasUsableConsent)
     }
 
     @Test

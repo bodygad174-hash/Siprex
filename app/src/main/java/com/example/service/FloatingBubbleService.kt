@@ -62,6 +62,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -97,6 +98,8 @@ class FloatingBubbleService : Service() {
     private var isStoppingCapture: Boolean = false
     private val isStartingCapture = AtomicBoolean(false)
     @Volatile
+    private var isServiceInitialized: Boolean = false
+    @Volatile
     private var hasReceivedFrameThisSession: Boolean = false
 
     @Volatile
@@ -125,7 +128,6 @@ class FloatingBubbleService : Service() {
     private var pendingFrameStableSinceMs: Long = 0L
     private var lastUpdateTick: Int = -1
     private var lastAppliedTick: Int = -1
-    private var keyboardPaused: Boolean = false
     private var activePipelineJob: Job? = null
     private var solutionAutoHideJob: Job? = null
     private var wrongAlertAutoHideJob: Job? = null
@@ -152,6 +154,13 @@ class FloatingBubbleService : Service() {
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createBubbleView()
+        if (bubbleRoot == null) {
+            isServiceInitialized = false
+            BubbleStateBus.setServiceRunning(false)
+            stopSelf()
+            return
+        }
+        isServiceInitialized = true
         observeBubbleState()
         BubbleStateBus.setServiceRunning(true)
         SessionPreferences.loadActiveSessionEndsAtMillis(this)?.let { endsAt ->
@@ -175,6 +184,12 @@ class FloatingBubbleService : Service() {
         }
         if (isPersistedSessionExpired()) {
             handleSessionExpired()
+            return START_NOT_STICKY
+        }
+        if (!isServiceInitialized) {
+            Log.w(TAG, "onStartCommand rejected because service initialization did not complete")
+            BubbleStateBus.setServiceRunning(false)
+            stopSelf()
             return START_NOT_STICKY
         }
         val activeEndsAt = SessionPreferences.loadActiveSessionEndsAtMillis(this)
@@ -220,7 +235,7 @@ class FloatingBubbleService : Service() {
             SessionPreferences.loadActiveSessionEndsAtMillis(this)?.let { endsAt ->
                 scheduleSessionExpiryWatcher(endsAt)
             }
-            if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
+            if (isServiceInitialized && scanJob?.isActive != true && !isStartingCapture.get() && ScreenCaptureHolder.hasUsableConsent) {
                 startScreenWatchingIfPermitted()
             }
         }
@@ -561,22 +576,27 @@ class FloatingBubbleService : Service() {
                         continue
                     }
 
-                    val bitmapCopy = synchronized(frameLock) {
-                        latestFrame?.let { frame ->
-                            try {
-                                if (!frame.isRecycled) frame.copy(Bitmap.Config.ARGB_8888, false) else null
-                            } catch (_: Exception) {
-                                null
+                    // تنفيذ نسخ الإطار وحساب البصمة خارج الخيط الرئيسي (Dispatchers.Default) لمنع تجميد الواجهة
+                    val snapshot = withContext(Dispatchers.Default) {
+                        val copy = synchronized(frameLock) {
+                            latestFrame?.let { frame ->
+                                try {
+                                    if (!frame.isRecycled) frame.copy(Bitmap.Config.ARGB_8888, false) else null
+                                } catch (_: Exception) {
+                                    null
+                                }
                             }
-                        }
+                        } ?: return@withContext null
+                        val hash = computeQuickFrameHash(copy)
+                        copy to hash
                     }
 
-                    if (bitmapCopy == null) {
+                    if (snapshot == null) {
                         delay(SCAN_INTERVAL_IDLE_MS)
                         continue
                     }
 
-                    val currentHash = computeQuickFrameHash(bitmapCopy)
+                    val (bitmapCopy, currentHash) = snapshot
                     if (currentHash != 0L && currentHash == lastAnalyzedFrameHash) {
                         bitmapCopy.recycle()
                         delay(SCAN_INTERVAL_UNCHANGED_MS)
@@ -609,7 +629,6 @@ class FloatingBubbleService : Service() {
                         val currentMode = BubbleStateBus.state.value.displayMode
 
                         if (quickDetect.isKeyboardOpen) {
-                            keyboardPaused = true
                             BubbleStateBus.hideForNoQuestion()
                             BubbleStateBus.setDiagnosticStatus("متوقف مؤقتاً أثناء الكتابة")
                             lastAnalyzedFrameHash = currentHash
@@ -617,7 +636,6 @@ class FloatingBubbleService : Service() {
                             delay(nextDelayMs)
                             continue
                         }
-                        keyboardPaused = false
 
                         if (!geminiSolver.isValidDetectedQuestion(quickDetect)) {
                             // إطار غير مهم أو دردشة أو كود معزول بدون سؤال: نراقب استمرار الخروج من صفحة السؤال لإبطال الحالة القديمة بأمان
@@ -1032,7 +1050,6 @@ class FloatingBubbleService : Service() {
             lastAnalyzedFrameHash = 0L
             pendingFrameHash = 0L
             pendingFrameStableSinceMs = 0L
-            keyboardPaused = false
             completedQuestionIds.clear()
             clearQuestionLock()
             val proj = mediaProjection
@@ -1553,7 +1570,6 @@ class FloatingBubbleService : Service() {
         private const val CHANNEL_ID = "tofas_bubble_watcher_channel"
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
-        private const val CAPTURE_FLASH_MS = 250L
         private const val STAGE_MIN_VISIBLE_MS = 650L
         private const val FRAME_INIT_TIMEOUT_MS = 10_000L
         private const val SOLUTION_AUTO_HIDE_MS = 12_000L

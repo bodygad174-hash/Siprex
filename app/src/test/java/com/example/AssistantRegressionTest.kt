@@ -1188,4 +1188,87 @@ class AssistantRegressionTest {
         assertEquals(PipelinePhase.SOLUTION_READY, finalState.pipelinePhase)
         assertEquals("الحل: س1 VAL_99", finalState.shortAnswerText)
     }
+
+    // 30: Part 1 — سؤالان مختلفان لهما نفس الإجابة ("4" و"true") يحصلان على بصمتين مختلفتين تماماً
+    @Test
+    fun `distinct questions with identical answers produce unique content fingerprints`() {
+        val assistant = GeminiTrainingAssistant()
+        val fpA = assistant.buildContentFingerprint(listOf(ExtractedQuestion(1, "What does 2 + 2 equal?")))
+        val fpB = assistant.buildContentFingerprint(listOf(ExtractedQuestion(1, "What does 1 + 3 equal?")))
+        assertTrue(fpA.isNotBlank() && fpB.isNotBlank())
+        assertFalse("2+2 and 1+3 must not collide even though both answer 4", fpA == fpB)
+
+        val fpTrueA = assistant.buildContentFingerprint(listOf(ExtractedQuestion(1, "Is JavaScript single-threaded?")))
+        val fpTrueB = assistant.buildContentFingerprint(listOf(ExtractedQuestion(1, "Does const prevent reassignment?")))
+        assertFalse("Two distinct true questions must not collide", fpTrueA == fpTrueB)
+
+        // نفس السؤال مع تغيّر المسافات/حالة الأحرف يظل بنفس البصمة
+        val fpSame = assistant.buildContentFingerprint(listOf(ExtractedQuestion(1, "  what  does   2 + 2 equal? ")))
+        assertEquals(fpA, fpSame)
+    }
+
+    // 31: Part 2 — تصنيف أخطاء الذكاء الاصطناعي (404 و400 غير المدعوم -> fallback فوري، 401/403 -> fail fast، 429/503/408/IO -> retry+fallback)
+    @Test
+    fun `classifyAiFailure and executeWithRetryAndFallback handle 404 400 401 403 408 429 503 and IO correctly`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+
+        assertEquals(
+            com.example.ai.AiFailureAction.IMMEDIATE_FALLBACK,
+            assistant.classifyAiFailure(IllegalStateException("404 model not found"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.IMMEDIATE_FALLBACK,
+            assistant.classifyAiFailure(IllegalStateException("400 thinking level not supported"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.FAIL_FAST,
+            assistant.classifyAiFailure(IllegalStateException("400 malformed json schema"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.FAIL_FAST,
+            assistant.classifyAiFailure(IllegalStateException("401 unauthorized"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.FAIL_FAST,
+            assistant.classifyAiFailure(IllegalStateException("403 forbidden"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.RETRY_THEN_FALLBACK,
+            assistant.classifyAiFailure(IllegalStateException("408 request timeout"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.RETRY_THEN_FALLBACK,
+            assistant.classifyAiFailure(IllegalStateException("429 rate limit exceeded"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.RETRY_THEN_FALLBACK,
+            assistant.classifyAiFailure(IllegalStateException("503 service unavailable"))
+        )
+        assertEquals(
+            com.example.ai.AiFailureAction.RETRY_THEN_FALLBACK,
+            assistant.classifyAiFailure(java.io.IOException("network reset"))
+        )
+
+        // 404 يجب أن ينتقل للـ fallback فوراً بعد محاولة واحدة فقط ودون أي تأخير retry
+        var primaryCalls = 0
+        var fallbackCalls = 0
+        val delays = mutableListOf<Long>()
+        val result = assistant.executeWithRetryAndFallback(
+            maxPrimaryAttempts = 3,
+            baseRetryDelayMs = 500L,
+            primaryCall = {
+                primaryCalls++
+                throw IllegalStateException("404 model not found")
+            },
+            fallbackCall = {
+                fallbackCalls++
+                "fallback-from-404"
+            },
+            delayFn = { delays.add(it) }
+        )
+        assertEquals("fallback-from-404", result)
+        assertEquals(1, primaryCalls)
+        assertEquals(1, fallbackCalls)
+        assertTrue(delays.isEmpty())
+    }
 }
