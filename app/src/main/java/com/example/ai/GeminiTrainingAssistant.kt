@@ -31,10 +31,10 @@ private const val DETECT_FALLBACK_TIMEOUT_MS = 11_000L
 private const val SOLVE_PRIMARY_TIMEOUT_MS = 12_000L
 private const val SOLVE_FALLBACK_TIMEOUT_MS = 15_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:408|429|503|504)\\b")
-private val MODEL_NOT_FOUND_HTTP_REGEX = Regex("\\b404\\b")
-private val AUTH_OR_PERM_HTTP_REGEX = Regex("\\b(?:401|403)\\b")
-private val BAD_REQUEST_HTTP_REGEX = Regex("\\b400\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("(?:^|\\b(?:http|status|code|error)\\s*[:=]?\\s*|\\b)(?:408|429|503|504)(?:\\b|$)")
+private val MODEL_NOT_FOUND_HTTP_REGEX = Regex("(?:^|\\b(?:http|status|code|error)\\s*[:=]?\\s*|\\b)404(?:\\b|$)")
+private val AUTH_OR_PERM_HTTP_REGEX = Regex("(?:^|\\b(?:http|status|code|error)\\s*[:=]?\\s*|\\b)(?:401|403)(?:\\b|$)")
+private val BAD_REQUEST_HTTP_REGEX = Regex("(?:^|\\b(?:http|status|code|error)\\s*[:=]?\\s*|\\b)400(?:\\b|$)")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -428,9 +428,9 @@ class GeminiTrainingAssistant(
         totalDeadlineMs: Long = (primaryTimeoutMs * maxPrimaryAttempts.coerceAtLeast(1)) + fallbackTimeoutMs + 2_000L
     ): T {
         val safeAttempts = maxPrimaryAttempts.coerceAtLeast(1)
-        val startedAtMs = System.currentTimeMillis()
+        val startedAtNs = System.nanoTime()
         for (attempt in 0 until safeAttempts) {
-            val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+            val elapsedMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L)
             val remainingBudgetMs = totalDeadlineMs - elapsedMs
             if (remainingBudgetMs <= 0L) {
                 Log.w(TAG, "Total AI deadline exceeded before attempt ${attempt + 1} — trying fallback")
@@ -466,7 +466,7 @@ class GeminiTrainingAssistant(
                 delayFn(backoffMs)
             }
         }
-        val elapsedBeforeFallback = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+        val elapsedBeforeFallback = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L)
         val effectiveFallbackTimeout = (totalDeadlineMs - elapsedBeforeFallback)
             .coerceIn(1L, fallbackTimeoutMs.coerceAtLeast(1L))
         return withTimeout(effectiveFallbackTimeout) { fallbackCall() }
