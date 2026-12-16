@@ -1,0 +1,6 @@
+{
+  "name": "مساعد توفاس",
+  "description": "مساعد توفاس — واجهة بسيطة وسريعة لإدارة الصلاحيات وتشغيل فقاعة الروبوت العائمة بألوان منصة توفاس وسيبريكس.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

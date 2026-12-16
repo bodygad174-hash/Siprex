@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">مساعد توفاس</string>
+    <string name="bubble_notification_channel_name">فقاعة مساعد توفاس</string>
+    <string name="bubble_notification_channel_desc">إشعار خفيف لإبقاء أيقونة مساعد توفاس نشطة فوق التطبيقات</string>
+    <string name="bubble_notification_title">مساعد توفاس نشط</string>
+    <string name="bubble_notification_text">الفقاعة العائمة جاهزة فوق التطبيقات</string>
+    <string name="bubble_notification_stop">إغلاق</string>
+    <string name="bubble_cd_robot">أيقونة روبوت مساعد توفاس</string>
+    <string name="bubble_cd_close">إغلاق الفقاعة</string>
+    <string name="bubble_cd_toggle_size">تصغير أو توسيع الفقاعة</string>
+    <string name="bubble_waiting_text">جاهز</string>
+</resources>

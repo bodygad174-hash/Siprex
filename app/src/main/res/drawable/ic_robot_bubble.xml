@@ -1,0 +1,53 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- هوائي علوي بتوهج سيبركس السماوي -->
+    <path
+        android:fillColor="#00C8FF"
+        android:pathData="M11.1,2.8h1.8v3.2h-1.8z" />
+    <path
+        android:fillColor="#00C8FF"
+        android:pathData="M12,1.2a1.6,1.6 0 1,0 0,3.2a1.6,1.6 0 1,0 0,-3.2z" />
+    <!-- جانبا السماعات بأزرق توفاس الملكي -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M2.1,10.2h2.2v5.4h-2.2a1,1 0 0,1 -1,-1v-3.4a1,1 0 0,1 1,-1z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M19.7,10.2h2.2a1,1 0 0,1 1,1v3.4a1,1 0 0,1 -1,1h-2.2z" />
+    <!-- الرأس الأبيض النقي بحواف ناعمة -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.5,6h11a3.2,3.2 0 0,1 3.2,3.2v8.2a3.2,3.2 0 0,1 -3.2,3.2h-11a3.2,3.2 0 0,1 -3.2,-3.2V9.2A3.2,3.2 0 0,1 6.5,6z" />
+    <!-- شاشة الوجه الكحلية العميقة (سيبريكس / توفاس) -->
+    <path
+        android:fillColor="#0B1D3A"
+        android:pathData="M6.8,8.9h10.4a2,2 0 0,1 2,2v3.8a2,2 0 0,1 -2,2H6.8a2,2 0 0,1 -2,-2v-3.8A2,2 0 0,1 6.8,8.9z" />
+    <!-- عينان سماويتان مضيئتان -->
+    <path
+        android:fillColor="#00C8FF"
+        android:pathData="M9.1,11.6a1.45,1.45 0 1,0 0,2.9a1.45,1.45 0 1,0 0,-2.9z" />
+    <path
+        android:fillColor="#00C8FF"
+        android:pathData="M14.9,11.6a1.45,1.45 0 1,0 0,2.9a1.45,1.45 0 1,0 0,-2.9z" />
+    <!-- لمعة بيضاء داخل العينين -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8.6,12.2a0.45,0.45 0 1,0 0,0.9a0.45,0.45 0 1,0 0,-0.9z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M14.4,12.2a0.45,0.45 0 1,0 0,0.9a0.45,0.45 0 1,0 0,-0.9z" />
+    <!-- ابتسامة أنيقة متوهجة -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="1.25"
+        android:strokeLineCap="round"
+        android:pathData="M9.4,15.4Q12,16.9 14.6,15.4" />
+    <!-- شريط لمبة سفلية -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M9.6,18.2h4.8a0.7,0.7 0 0,1 0,1.4h-4.8a0.7,0.7 0 0,1 0,-1.4z" />
+</vector>
