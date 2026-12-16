@@ -129,10 +129,10 @@ class GeminiTrainingAssistant(
                 description = "معرّف نصي قصير يصف محتوى السؤال المحدد (مثل q_js_slice_alex) وليس رقماً عاماً مثل q1."
             ),
             "hasQuestionPrompt" to Schema.boolean(
-                description = "true فقط إذا وجد نص سؤال صريح أو طلب حل/حساب/اختيار/تصحيح واضح."
+                description = "true فقط إذا وجد نص سؤال صريح أو طلب حل/حساب/اختيار/تصحيح واضح (شرط إلزامي لقبول السؤال)."
             ),
             "hasAnswerAreaOrChoices" to Schema.boolean(
-                description = "true إذا وجدت اختيارات متعددة أو حقل إدخال إجابة أو زر تحقق/إرسال."
+                description = "true إذا وجدت اختيارات متعددة أو حقل إدخال إجابة أو زر تحقق/إرسال (إشارة داعمة إضافية)."
             ),
             "isChatOrMessagingOrFeed" to Schema.boolean(
                 description = "true إذا كانت الشاشة محادثة/رسائل، خلاصة اجتماعية، إشعارات، إعدادات أو تطبيقاً عادياً ليس صفحة سؤال."
@@ -290,9 +290,10 @@ class GeminiTrainingAssistant(
             systemInstruction = content {
                 text(
                     "مهمتك الوحيدة والفورية: تحقّق بصرامة إن كانت الشاشة تعرض سؤالاً تعليمياً أو برمجياً حقيقياً ومكتملاً.\n" +
-                        "- أعد hasProgrammingQuestion = false فوراً إذا كانت الشاشة: محادثة/تطبيق مراسلة، رسالة تحتوي على كلمة برمجية أو مقطع كود معزول، صفحة ويب عادية، إشعاراً، قائمة، أو سؤالاً ناقصاً غير واضح.\n" +
+                        "- أعد hasProgrammingQuestion = false فوراً إذا كانت الشاشة: محادثة/تطبيق مراسلة، رسالة تحتوي على كلمة برمجية أو مقطع كود معزول، منشوراً اجتماعياً، صفحة ويب عادية، إشعاراً، إعدادات، قائمة، أو سؤالاً ناقصاً غير واضح.\n" +
                         "- أعد isChatOrMessagingOrFeed = true لأي شاشة محادثة أو رسائل أو منشورات اجتماعية.\n" +
-                        "- أعد hasProgrammingQuestion = true فقط عند وجود سياق سؤال صريح (hasQuestionPrompt) ومحتوى كافٍ ومكتمل مع اختيارات أو منطقة إجابة (hasAnswerAreaOrChoices).\n" +
+                        "- الشرط الأساسي لـ hasProgrammingQuestion = true هو وجود نص سؤال أو مهمة تعليمية صريحة (hasQuestionPrompt = true) ومكتملة خارج تطبيقات المراسلة والمنشورات.\n" +
+                        "- اضبط hasAnswerAreaOrChoices = true كإشارة داعمة عند وجود اختيارات أو حقل إدخال إجابة، ولكن وجود منطقة إجابة وحدها بدون نص سؤال صريح لا يُعد سؤالاً صالحاً.\n" +
                         "- إذا كنت غير متأكد، أعد hasProgrammingQuestion = false.\n" +
                         "- لا تستخرج النص ولا تحل السؤال."
                 )
@@ -697,7 +698,8 @@ class GeminiTrainingAssistant(
         onSolving: (questionId: String) -> Unit,
         onAnswerReady: (questionId: String, result: ScreenScanResult) -> Unit,
         onError: (questionId: String, message: String) -> Unit,
-        isCurrent: () -> Boolean
+        isCurrent: () -> Boolean,
+        onQuestionIdResolved: (provisionalId: String, canonicalId: String) -> Unit = { _, _ -> }
     ): ScreenScanResult? {
         if (!isCurrent()) return null
 
@@ -714,38 +716,44 @@ class GeminiTrainingAssistant(
             )
         }
 
-        if (!quickDetection.hasProgrammingQuestion) {
+        if (!isValidDetectedQuestion(quickDetection)) {
             return null
         }
 
-        val qId = quickDetection.questionId.ifBlank { "q_${System.currentTimeMillis()}" }
+        val provisionalId = quickDetection.questionId.ifBlank { "q_${System.currentTimeMillis()}" }
 
         // المرحلة 1: تظهر فوراً قبل بدء قراءة النص وقبل الحل
-        onDetected(qId)
+        onDetected(provisionalId)
 
-        val detection = readFn(quickDetection.copy(questionId = qId))
+        val detection = readFn(quickDetection.copy(questionId = provisionalId))
         if (!isCurrent()) return null
 
         if (!detection.readSucceeded || detection.questions.isEmpty()) {
-            onError(qId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
+            onError(provisionalId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
             return null
         }
 
-        // المرحلة 2: تأكيد نجاح القراءة ثم عرض جارٍ التحليل والحل
-        onReadingSucceeded(qId)
-        if (!isCurrent()) return null
-        onSolving(qId)
+        // ترقية المعرّف المؤقت (بصمة الإطار) إلى بصمة المحتوى الدلالية الحقيقية (cf_...) إن وُجدت
+        val canonicalId = detection.questionId.ifBlank { provisionalId }
+        if (canonicalId != provisionalId) {
+            onQuestionIdResolved(provisionalId, canonicalId)
+        }
 
-        val solved = solveFn(detection.copy(questionId = qId))
+        // المرحلة 2: تأكيد نجاح القراءة ثم إخفاء الفقاعة تماماً أثناء التحليل والحل
+        onReadingSucceeded(canonicalId)
+        if (!isCurrent()) return null
+        onSolving(canonicalId)
+
+        val solved = solveFn(detection.copy(questionId = canonicalId))
         if (!isCurrent()) return null
 
         if (solved.answers.isEmpty()) {
-            onError(qId, "تعذّر استخراج حل مؤكد لهذا السؤال")
+            onError(canonicalId, "تعذّر استخراج حل مؤكد لهذا السؤال")
             return solved
         }
 
         // المرحلة 3: عرض الحل النهائي الكامل
-        onAnswerReady(qId, solved)
+        onAnswerReady(canonicalId, solved)
         return solved
     }
 
@@ -781,13 +789,16 @@ class GeminiTrainingAssistant(
     }
 
     /**
-     * تحقّق محافظ يمنع الإنذارات الكاذبة في تطبيقات المحادثة والشاشات العادية دون أي قائمة سوداء بأسماء التطبيقات.
+     * السياسة الموحّدة للتحقق من وجود سؤال تعليمي/برمجي حقيقي:
+     * - يرفض الشاشات غير السؤال، لوحة المفاتيح المفتوحة، المحادثات/المنشورات/الرسائل.
+     * - يشترط وجود نص سؤال أو مهمة تعليمية صريحة (hasQuestionPrompt == true).
+     * - حقل الإجابة/الاختيارات (hasAnswerAreaOrChoices) داعم وليس بديلاً عن نص السؤال، ولا يمنع الأسئلة المفتوحة المشروعة.
      */
     internal fun isValidDetectedQuestion(quick: QuickDetectionResult): Boolean {
         if (!quick.hasProgrammingQuestion) return false
         if (quick.isKeyboardOpen) return false
         if (quick.isChatOrMessagingOrFeed) return false
-        if (!quick.hasQuestionPrompt && !quick.hasAnswerAreaOrChoices) return false
+        if (!quick.hasQuestionPrompt) return false
         return true
     }
 

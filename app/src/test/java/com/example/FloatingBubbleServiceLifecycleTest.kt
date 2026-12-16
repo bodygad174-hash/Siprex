@@ -30,6 +30,14 @@ class FloatingBubbleServiceLifecycleTest {
         context = ApplicationProvider.getApplicationContext()
         ScreenCaptureHolder.clear()
         SessionPreferences.clearExpiredSession(context)
+        BubbleStateBus.updateCaptureState(
+            status = com.example.service.CapturePipelineStatus.IDLE,
+            mediaProjectionInitialized = false,
+            virtualDisplayCreated = false,
+            receivedValidFrame = false,
+            monitoringLoopRunning = false,
+            statusMessage = "جاهز للتشغيل"
+        )
         BubbleStateBus.setServiceRunning(false)
         BubbleStateBus.hideForNoQuestion()
     }
@@ -113,5 +121,95 @@ class FloatingBubbleServiceLifecycleTest {
         assertFalse(BubbleStateBus.state.value.isServiceRunning)
         assertFalse(SessionPreferences.loadMonitoringActive(context))
         assertEquals(0L, SessionPreferences.loadRawSessionEndsAtMillis(context))
+    }
+
+    @Test
+    fun `ScreenCaptureHolder enforces single-use token consumption and revocation state transitions`() {
+        assertEquals(com.example.service.CaptureConsentState.MISSING, ScreenCaptureHolder.consentState)
+        assertFalse(ScreenCaptureHolder.hasUsableConsent)
+        assertEquals(null, ScreenCaptureHolder.consumeProjectionResult())
+
+        ScreenCaptureHolder.setProjectionResult(-1, Intent("fake_projection_data"))
+        assertEquals(com.example.service.CaptureConsentState.AVAILABLE, ScreenCaptureHolder.consentState)
+        assertTrue(ScreenCaptureHolder.hasUsableConsent)
+
+        val consumed = ScreenCaptureHolder.consumeProjectionResult()
+        assertTrue(consumed != null)
+        assertEquals(com.example.service.CaptureConsentState.CONSUMED, ScreenCaptureHolder.consentState)
+        assertFalse(ScreenCaptureHolder.hasUsableConsent)
+        assertEquals(null, ScreenCaptureHolder.consumeProjectionResult())
+
+        ScreenCaptureHolder.markRevoked("توقفت المشاركة")
+        assertEquals(com.example.service.CaptureConsentState.REVOKED, ScreenCaptureHolder.consentState)
+        assertEquals(com.example.service.CapturePipelineStatus.STOPPED, ScreenCaptureHolder.pipelineStatus)
+        assertEquals("توقفت المشاركة", ScreenCaptureHolder.lastErrorMessage)
+    }
+
+    @Test
+    fun `resolveMissingConsentMessage distinguishes MISSING CONSUMED REVOKED and active sessions`() {
+        assertEquals(
+            "موافقة قراءة الشاشة مطلوبة",
+            FloatingBubbleService.resolveMissingConsentMessage(
+                com.example.service.CaptureConsentState.MISSING,
+                hasActiveSession = false
+            )
+        )
+        assertEquals(
+            "يلزم إعادة منح إذن قراءة الشاشة لاستئناف الجلسة",
+            FloatingBubbleService.resolveMissingConsentMessage(
+                com.example.service.CaptureConsentState.MISSING,
+                hasActiveSession = true
+            )
+        )
+        assertEquals(
+            "موافقة قراءة الشاشة مطلوبة من جديد",
+            FloatingBubbleService.resolveMissingConsentMessage(
+                com.example.service.CaptureConsentState.CONSUMED,
+                hasActiveSession = false
+            )
+        )
+        assertEquals(
+            "موافقة قراءة الشاشة مطلوبة من جديد لاستئناف الجلسة",
+            FloatingBubbleService.resolveMissingConsentMessage(
+                com.example.service.CaptureConsentState.REVOKED,
+                hasActiveSession = true
+            )
+        )
+        assertEquals(
+            "جارٍ تهيئة قراءة الشاشة",
+            FloatingBubbleService.resolveMissingConsentMessage(
+                com.example.service.CaptureConsentState.AVAILABLE,
+                hasActiveSession = true
+            )
+        )
+    }
+
+    @Test
+    fun `onStartCommand with consumed token reports fresh consent required and does not overwrite FAILED_NO_FRAMES`() {
+        ScreenCaptureHolder.setProjectionResult(-1, Intent("fake_token"))
+        ScreenCaptureHolder.consumeProjectionResult()
+
+        val controller = Robolectric.buildService(FloatingBubbleService::class.java)
+        val service = controller.get()
+        val result = service.onStartCommand(Intent(context, FloatingBubbleService::class.java), 0, 1)
+
+        assertEquals(Service.START_STICKY, result)
+        assertEquals(
+            com.example.service.CapturePipelineStatus.CONSENT_REQUIRED,
+            BubbleStateBus.state.value.captureStatus
+        )
+        assertTrue(BubbleStateBus.state.value.lastStatusMessage.contains("مطلوبة من جديد"))
+
+        // لا ينبغي استبدال خطأ FAILED_NO_FRAMES برسالة إذن مضللة
+        BubbleStateBus.updateCaptureState(
+            status = com.example.service.CapturePipelineStatus.FAILED_NO_FRAMES,
+            statusMessage = "تعذّر بدء قراءة الشاشة — لم تصل إطارات من الشاشة"
+        )
+        service.onStartCommand(Intent(context, FloatingBubbleService::class.java), 0, 2)
+        assertEquals(
+            com.example.service.CapturePipelineStatus.FAILED_NO_FRAMES,
+            BubbleStateBus.state.value.captureStatus
+        )
+        assertTrue(BubbleStateBus.state.value.lastStatusMessage.contains("لم تصل إطارات"))
     }
 }

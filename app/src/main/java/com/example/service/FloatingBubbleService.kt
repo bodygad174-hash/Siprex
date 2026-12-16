@@ -91,8 +91,13 @@ class FloatingBubbleService : Service() {
     private var captureHandler: Handler? = null
     private var scanJob: Job? = null
     private var sessionExpiryJob: Job? = null
+    private var frameInitTimeoutJob: Job? = null
     @Volatile
     private var isStoppingCapture: Boolean = false
+    @Volatile
+    private var isStartingCapture: Boolean = false
+    @Volatile
+    private var hasReceivedFrameThisSession: Boolean = false
 
     @Volatile
     private var latestFrame: Bitmap? = null
@@ -119,6 +124,7 @@ class FloatingBubbleService : Service() {
     private var pendingFrameHash: Long = 0L
     private var pendingFrameStableSinceMs: Long = 0L
     private var lastUpdateTick: Int = -1
+    private var lastAppliedTick: Int = -1
     private var keyboardPaused: Boolean = false
     private var activePipelineJob: Job? = null
     private var solutionAutoHideJob: Job? = null
@@ -175,19 +181,31 @@ class FloatingBubbleService : Service() {
         if (activeEndsAt != null) {
             scheduleSessionExpiryWatcher(activeEndsAt)
         }
-        if (scanJob?.isActive != true) {
-            if (ScreenCaptureHolder.hasPermission) {
+        if (scanJob?.isActive != true && !isStartingCapture) {
+            if (ScreenCaptureHolder.hasUsableConsent) {
                 startScreenWatchingIfPermitted()
             } else {
-                // في Android 14+ لا يمكن استعادة رمز MediaProjection بعد موت العملية؛
-                // نحفظ حالة الجلسة النشطة ونبلّغ المستخدم بوضوح دون الادعاء بأن التصوير يعمل.
-                val status = if (activeEndsAt != null) {
-                    "يلزم إعادة منح إذن قراءة الشاشة لاستئناف الجلسة"
-                } else {
-                    "يلزم منح إذن قراءة الشاشة"
+                val currentCaptureStatus = BubbleStateBus.state.value.captureStatus
+                val alreadyHasSpecificFailure = currentCaptureStatus == CapturePipelineStatus.FAILED_INIT ||
+                    currentCaptureStatus == CapturePipelineStatus.FAILED_NO_FRAMES ||
+                    currentCaptureStatus == CapturePipelineStatus.INITIALIZING
+                if (!alreadyHasSpecificFailure) {
+                    // في Android 14+ لا يمكن استعادة رمز MediaProjection بعد استهلاكه أو موت العملية؛
+                    // نميّز بين عدم وجود موافقة وبين انتهاء/استهلاك رمز سابق.
+                    val status = resolveMissingConsentMessage(
+                        consentState = ScreenCaptureHolder.consentState,
+                        hasActiveSession = activeEndsAt != null
+                    )
+                    BubbleStateBus.updateCaptureState(
+                        status = CapturePipelineStatus.CONSENT_REQUIRED,
+                        mediaProjectionInitialized = false,
+                        virtualDisplayCreated = false,
+                        receivedValidFrame = false,
+                        monitoringLoopRunning = false,
+                        statusMessage = status
+                    )
+                    updateNotification(status)
                 }
-                BubbleStateBus.setDiagnosticStatus(status)
-                updateNotification(status)
             }
         }
         return START_STICKY
@@ -282,8 +300,10 @@ class FloatingBubbleService : Service() {
             .addAction(0, getString(R.string.bubble_notification_stop), stopIntent)
             .build()
 
+        val shouldIncludeMediaProjectionType =
+            ScreenCaptureHolder.hasUsableConsent || mediaProjection != null || isStartingCapture
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val fgsType = if (ScreenCaptureHolder.hasPermission) {
+            val fgsType = if (shouldIncludeMediaProjectionType) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             } else {
@@ -291,7 +311,7 @@ class FloatingBubbleService : Service() {
             }
             startForeground(NOTIFICATION_ID, notification, fgsType)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (ScreenCaptureHolder.hasPermission) {
+            val fgsType = if (shouldIncludeMediaProjectionType) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             } else {
                 0
@@ -308,11 +328,39 @@ class FloatingBubbleService : Service() {
 
     @SuppressLint("WrongConstant")
     private fun startScreenWatchingIfPermitted() {
-        if (mediaProjection != null && scanJob?.isActive == true) {
+        if (isStartingCapture || (mediaProjection != null && scanJob?.isActive == true)) {
             return
         }
-        val code = ScreenCaptureHolder.resultCode ?: return
-        val data = ScreenCaptureHolder.resultData ?: return
+        val consent = ScreenCaptureHolder.consumeProjectionResult()
+        if (consent == null) {
+            val hasActiveSession = SessionPreferences.loadActiveSessionEndsAtMillis(this) != null
+            val status = resolveMissingConsentMessage(
+                consentState = ScreenCaptureHolder.consentState,
+                hasActiveSession = hasActiveSession
+            )
+            BubbleStateBus.updateCaptureState(
+                status = CapturePipelineStatus.CONSENT_REQUIRED,
+                mediaProjectionInitialized = false,
+                virtualDisplayCreated = false,
+                receivedValidFrame = false,
+                monitoringLoopRunning = false,
+                statusMessage = status
+            )
+            updateNotification(status)
+            return
+        }
+        val (code, data) = consent
+        isStartingCapture = true
+        hasReceivedFrameThisSession = false
+        BubbleStateBus.updateCaptureState(
+            status = CapturePipelineStatus.INITIALIZING,
+            mediaProjectionInitialized = false,
+            virtualDisplayCreated = false,
+            receivedValidFrame = false,
+            monitoringLoopRunning = false,
+            statusMessage = "جارٍ تهيئة قراءة الشاشة"
+        )
+        updateNotification("جارٍ تهيئة قراءة الشاشة")
 
         try {
             // ضمان تسجيل الخدمة كـ Foreground Service من نوع mediaProjection قبل استدعاء getMediaProjection
@@ -321,17 +369,42 @@ class FloatingBubbleService : Service() {
             val projectionManager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = projectionManager.getMediaProjection(code, data) ?: run {
-                BubbleStateBus.setDiagnosticStatus("فشل إنشاء جلسة تصوير الشاشة")
+                val msg = "تعذّر بدء قراءة الشاشة (فشل إنشاء جلسة التصوير)"
+                ScreenCaptureHolder.markConsumed()
+                BubbleStateBus.updateCaptureState(
+                    status = CapturePipelineStatus.FAILED_INIT,
+                    mediaProjectionInitialized = false,
+                    virtualDisplayCreated = false,
+                    receivedValidFrame = false,
+                    monitoringLoopRunning = false,
+                    statusMessage = msg
+                )
                 BubbleStateBus.hideForNoQuestion()
+                updateNotification(msg)
                 return
             }
+
+            BubbleStateBus.updateCaptureState(
+                status = CapturePipelineStatus.INITIALIZING,
+                mediaProjectionInitialized = true,
+                statusMessage = "جارٍ تهيئة قراءة الشاشة"
+            )
 
             val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
                     if (!isStoppingCapture) {
-                        ScreenCaptureHolder.clear()
+                        val stoppedMsg = "توقفت مشاركة الشاشة — موافقة قراءة الشاشة مطلوبة من جديد"
+                        ScreenCaptureHolder.markRevoked(stoppedMsg)
                         stopScreenWatching()
-                        BubbleStateBus.setDiagnosticStatus("توقفت مشاركة الشاشة")
+                        BubbleStateBus.updateCaptureState(
+                            status = CapturePipelineStatus.STOPPED,
+                            mediaProjectionInitialized = false,
+                            virtualDisplayCreated = false,
+                            receivedValidFrame = false,
+                            monitoringLoopRunning = false,
+                            statusMessage = stoppedMsg
+                        )
+                        updateNotification(stoppedMsg)
                     }
                 }
             }
@@ -366,7 +439,10 @@ class FloatingBubbleService : Service() {
                     null
                 } ?: return@setOnImageAvailableListener
                 val now = System.currentTimeMillis()
-                if (latestFrame != null && now - lastFrameCapturedAtMs < FRAME_CAPTURE_THROTTLE_MS) {
+                val shouldThrottle = synchronized(frameLock) {
+                    latestFrame != null && now - lastFrameCapturedAtMs < FRAME_CAPTURE_THROTTLE_MS
+                }
+                if (shouldThrottle) {
                     image.close()
                     return@setOnImageAvailableListener
                 }
@@ -392,6 +468,19 @@ class FloatingBubbleService : Service() {
                         latestFrame?.recycle()
                         latestFrame = cropped
                     }
+                    if (!hasReceivedFrameThisSession) {
+                        hasReceivedFrameThisSession = true
+                        frameInitTimeoutJob?.cancel()
+                        frameInitTimeoutJob = null
+                        val activeHours = BubbleStateBus.state.value.sessionDurationHours
+                        val activeMsg = "قراءة الشاشة تعمل ($activeHours ساعة)"
+                        BubbleStateBus.updateCaptureState(
+                            status = CapturePipelineStatus.ACTIVE_RECEIVING_FRAMES,
+                            receivedValidFrame = true,
+                            statusMessage = activeMsg
+                        )
+                        updateNotification(activeMsg)
+                    }
                     BubbleStateBus.incrementFramesCaptured()
                 } catch (_: Exception) {
                 } finally {
@@ -408,7 +497,7 @@ class FloatingBubbleService : Service() {
                 reader.surface,
                 null,
                 handler
-            )
+            ) ?: throw IllegalStateException("createVirtualDisplay returned null")
 
             mediaProjection = projection
             imageReader = reader
@@ -420,9 +509,29 @@ class FloatingBubbleService : Service() {
             BubbleStateBus.setAutoWatchActive(true)
             BubbleStateBus.setSessionEndsAtMillis(sessionEndsAtMillis)
             BubbleStateBus.hideForNoQuestion()
-            BubbleStateBus.setDiagnosticStatus("يراقب الشاشة (${sessionHours} ساعة)")
-            updateNotification("يراقب الشاشة (${sessionHours} ساعة)")
+            BubbleStateBus.updateCaptureState(
+                status = CapturePipelineStatus.PROJECTION_ACTIVE,
+                mediaProjectionInitialized = true,
+                virtualDisplayCreated = true,
+                receivedValidFrame = false,
+                monitoringLoopRunning = true,
+                statusMessage = "جارٍ تهيئة قراءة الشاشة"
+            )
             scheduleSessionExpiryWatcher(sessionEndsAtMillis)
+
+            frameInitTimeoutJob?.cancel()
+            frameInitTimeoutJob = serviceScope.launch {
+                delay(FRAME_INIT_TIMEOUT_MS)
+                if (!hasReceivedFrameThisSession && virtualDisplay != null) {
+                    val timeoutMsg = "تعذّر بدء قراءة الشاشة — لم تصل إطارات من الشاشة"
+                    BubbleStateBus.updateCaptureState(
+                        status = CapturePipelineStatus.FAILED_NO_FRAMES,
+                        receivedValidFrame = false,
+                        statusMessage = timeoutMsg
+                    )
+                    updateNotification(timeoutMsg)
+                }
+            }
 
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
@@ -656,13 +765,18 @@ class FloatingBubbleService : Service() {
                                         } else {
                                             val fresh = geminiSolver.readQuestionText(
                                                 screenshot = readBitmapCopy,
-                                                knownQuestionId = quick.questionId
+                                                knownQuestionId = ""
                                             )
                                             if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
                                                 cachedDetectionHash = currentHash
                                                 cachedDetection = fresh
                                             }
                                             fresh
+                                        }
+                                    },
+                                    onQuestionIdResolved = { provisionalId, canonicalId ->
+                                        if (generation == pipelineGeneration) {
+                                            BubbleStateBus.promoteQuestionId(provisionalId, canonicalId)
                                         }
                                     },
                                     solveFn = { detection ->
@@ -784,7 +898,7 @@ class FloatingBubbleService : Service() {
                                 }
                             }
                         }
-                        activePipelineJob = pipelineJob
+                        activePipelineJob = pipelineJob.takeIf { it.isActive }
                         pipelineJob.join()
                     } catch (e: TimeoutCancellationException) {
                         Log.w(TAG, "Quick detection timed out — backing off", e)
@@ -810,10 +924,22 @@ class FloatingBubbleService : Service() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start MediaProjection", e)
+            stopScreenWatching()
+            val errorDetail = e.message?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            val failMsg = "تعذّر بدء قراءة الشاشة$errorDetail"
+            BubbleStateBus.updateCaptureState(
+                status = CapturePipelineStatus.FAILED_INIT,
+                mediaProjectionInitialized = false,
+                virtualDisplayCreated = false,
+                receivedValidFrame = false,
+                monitoringLoopRunning = false,
+                statusMessage = failMsg
+            )
             BubbleStateBus.setAutoWatchActive(false)
             BubbleStateBus.hideForNoQuestion()
-            BubbleStateBus.setDiagnosticStatus("تعذّر تشغيل قراءة الشاشة")
-            updateNotification("تعذّر تشغيل قراءة الشاشة")
+            updateNotification("تعذّر بدء قراءة الشاشة")
+        } finally {
+            isStartingCapture = false
         }
     }
 
@@ -852,6 +978,8 @@ class FloatingBubbleService : Service() {
     }
 
     private fun stopScreenWatching() {
+        frameInitTimeoutJob?.cancel()
+        frameInitTimeoutJob = null
         scanJob?.cancel()
         scanJob = null
         activePipelineJob?.cancel()
@@ -865,17 +993,25 @@ class FloatingBubbleService : Service() {
             solutionAutoHideJob = null
             wrongAlertAutoHideJob?.cancel()
             wrongAlertAutoHideJob = null
+            imageReader?.setOnImageAvailableListener(null, null)
             virtualDisplay?.release()
             virtualDisplay = null
             imageReader?.close()
             imageReader = null
-            captureThread?.quitSafely()
+            captureThread?.let { thread ->
+                thread.quitSafely()
+                try {
+                    thread.join(250L)
+                } catch (_: InterruptedException) {
+                }
+            }
             captureThread = null
             captureHandler = null
             synchronized(frameLock) {
                 latestFrame?.recycle()
                 latestFrame = null
             }
+            hasReceivedFrameThisSession = false
             lastFrameCapturedAtMs = 0L
             lastAnalyzedFrameHash = 0L
             pendingFrameHash = 0L
@@ -904,6 +1040,7 @@ class FloatingBubbleService : Service() {
             BubbleStateBus.hideForNoQuestion()
         } finally {
             isStoppingCapture = false
+            isStartingCapture = false
         }
     }
 
@@ -923,12 +1060,13 @@ class FloatingBubbleService : Service() {
         BubbleStateBus.setDiagnosticStatus("جاهز (${answers.size} سؤال)")
     }
 
-    private fun scheduleSolutionAutoHide(questionId: String) {
+    private fun scheduleSolutionAutoHide(questionId: String, expectedTick: Int) {
         solutionAutoHideJob?.cancel()
         solutionAutoHideJob = serviceScope.launch {
             delay(SOLUTION_AUTO_HIDE_MS)
             val state = BubbleStateBus.state.value
-            if (state.displayMode == BubbleDisplayMode.ANSWER_READY &&
+            if (state.updateTick == expectedTick &&
+                state.displayMode == BubbleDisplayMode.ANSWER_READY &&
                 (questionId.isBlank() || state.activeQuestionId == questionId)
             ) {
                 BubbleStateBus.hideAndMonitorAnswer(questionId.ifBlank { state.activeQuestionId })
@@ -936,12 +1074,13 @@ class FloatingBubbleService : Service() {
         }
     }
 
-    private fun scheduleWrongAlertAutoHide(questionId: String) {
+    private fun scheduleWrongAlertAutoHide(questionId: String, expectedTick: Int) {
         wrongAlertAutoHideJob?.cancel()
         wrongAlertAutoHideJob = serviceScope.launch {
             delay(WRONG_ALERT_AUTO_HIDE_MS)
             val state = BubbleStateBus.state.value
-            if (state.displayMode == BubbleDisplayMode.WRONG_ALERT &&
+            if (state.updateTick == expectedTick &&
+                state.displayMode == BubbleDisplayMode.WRONG_ALERT &&
                 (questionId.isBlank() || state.activeQuestionId == questionId)
             ) {
                 BubbleStateBus.hideAndMonitorAnswer(questionId.ifBlank { state.activeQuestionId })
@@ -1146,12 +1285,12 @@ class FloatingBubbleService : Service() {
     private fun observeBubbleState() {
         serviceScope.launch {
             BubbleStateBus.events.collect { state ->
-                applyBubbleStyle(state)
-                if (state.displayMode == BubbleDisplayMode.QUESTION_DETECTED ||
-                    state.displayMode == BubbleDisplayMode.QUESTION_READING
-                ) {
-                    delay(STAGE_MIN_VISIBLE_MS)
+                // رفض أي حدث قديم متأخر حتى لا يستبدل حالة سؤال أحدث
+                if (state.updateTick < lastAppliedTick) {
+                    return@collect
                 }
+                lastAppliedTick = state.updateTick
+                applyBubbleStyle(state)
             }
         }
     }
@@ -1303,7 +1442,7 @@ class FloatingBubbleService : Service() {
                 }
                 close.setTextColor(closeText)
                 close.visibility = View.VISIBLE
-                scheduleSolutionAutoHide(state.activeQuestionId)
+                scheduleSolutionAutoHide(state.activeQuestionId, state.updateTick)
             }
             BubbleDisplayMode.WRONG_ALERT -> {
                 // تنبيه مدمج فقط عند اختيار/كتابة إجابة خاطئة
@@ -1340,7 +1479,7 @@ class FloatingBubbleService : Service() {
                         .setInterpolator(OvershootInterpolator(2.0f))
                         .start()
                 }
-                scheduleWrongAlertAutoHide(state.activeQuestionId)
+                scheduleWrongAlertAutoHide(state.activeQuestionId, state.updateTick)
             }
         }
         lastUpdateTick = state.updateTick
@@ -1400,6 +1539,7 @@ class FloatingBubbleService : Service() {
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
         private const val CAPTURE_FLASH_MS = 250L
         private const val STAGE_MIN_VISIBLE_MS = 650L
+        private const val FRAME_INIT_TIMEOUT_MS = 10_000L
         private const val SOLUTION_AUTO_HIDE_MS = 12_000L
         private const val WRONG_ALERT_AUTO_HIDE_MS = 6_000L
         private const val STABILITY_DEBOUNCE_MS = 220L
@@ -1410,6 +1550,26 @@ class FloatingBubbleService : Service() {
         private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
         private const val FRAME_CAPTURE_THROTTLE_MS = 220L
         private const val MAX_CAPTURE_WIDTH = 960
+
+        internal fun resolveMissingConsentMessage(
+            consentState: CaptureConsentState,
+            hasActiveSession: Boolean
+        ): String {
+            return when (consentState) {
+                CaptureConsentState.CONSUMED,
+                CaptureConsentState.REVOKED -> if (hasActiveSession) {
+                    "موافقة قراءة الشاشة مطلوبة من جديد لاستئناف الجلسة"
+                } else {
+                    "موافقة قراءة الشاشة مطلوبة من جديد"
+                }
+                CaptureConsentState.MISSING -> if (hasActiveSession) {
+                    "يلزم إعادة منح إذن قراءة الشاشة لاستئناف الجلسة"
+                } else {
+                    "موافقة قراءة الشاشة مطلوبة"
+                }
+                CaptureConsentState.AVAILABLE -> "جارٍ تهيئة قراءة الشاشة"
+            }
+        }
 
         internal fun shouldShowWrongAnswerAlert(
             detectedAttempt: String,

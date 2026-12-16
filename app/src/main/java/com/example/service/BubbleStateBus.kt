@@ -84,6 +84,11 @@ data class BubbleState(
     val framesCapturedCount: Int = 0,
     val sessionDurationHours: Int = 24,
     val sessionEndsAtMillis: Long? = null,
+    val captureStatus: CapturePipelineStatus = CapturePipelineStatus.IDLE,
+    val isMediaProjectionInitialized: Boolean = false,
+    val isVirtualDisplayCreated: Boolean = false,
+    val hasReceivedValidFrame: Boolean = false,
+    val isMonitoringLoopRunning: Boolean = false,
     val updateTick: Int = 0
 ) {
     val hasMoreAnswers: Boolean
@@ -155,8 +160,56 @@ object BubbleStateBus {
                 isQuestionVisible = if (!running) false else it.isQuestionVisible,
                 activeQuestionId = if (!running) "" else it.activeQuestionId,
                 stageMessage = if (!running) "" else it.stageMessage,
-                sessionEndsAtMillis = if (!running) null else it.sessionEndsAtMillis
+                sessionEndsAtMillis = if (!running) null else it.sessionEndsAtMillis,
+                isMediaProjectionInitialized = if (!running) false else it.isMediaProjectionInitialized,
+                isVirtualDisplayCreated = if (!running) false else it.isVirtualDisplayCreated,
+                hasReceivedValidFrame = if (!running) false else it.hasReceivedValidFrame,
+                isMonitoringLoopRunning = if (!running) false else it.isMonitoringLoopRunning,
+                captureStatus = if (!running) {
+                    if (it.captureStatus == CapturePipelineStatus.FAILED_INIT ||
+                        it.captureStatus == CapturePipelineStatus.FAILED_NO_FRAMES ||
+                        it.captureStatus == CapturePipelineStatus.CONSENT_REQUIRED
+                    ) it.captureStatus else CapturePipelineStatus.STOPPED
+                } else {
+                    it.captureStatus
+                }
             )
+        }
+    }
+
+    fun updateCaptureState(
+        status: CapturePipelineStatus,
+        mediaProjectionInitialized: Boolean? = null,
+        virtualDisplayCreated: Boolean? = null,
+        receivedValidFrame: Boolean? = null,
+        monitoringLoopRunning: Boolean? = null,
+        statusMessage: String? = null
+    ) {
+        ScreenCaptureHolder.updatePipelineStatus(status, statusMessage)
+        _state.update { current ->
+            current.copy(
+                captureStatus = status,
+                isMediaProjectionInitialized = mediaProjectionInitialized ?: current.isMediaProjectionInitialized,
+                isVirtualDisplayCreated = virtualDisplayCreated ?: current.isVirtualDisplayCreated,
+                hasReceivedValidFrame = receivedValidFrame ?: current.hasReceivedValidFrame,
+                isMonitoringLoopRunning = monitoringLoopRunning ?: current.isMonitoringLoopRunning,
+                lastStatusMessage = statusMessage ?: current.lastStatusMessage
+            )
+        }
+    }
+
+    /**
+     * ترقية المعرّف المؤقت المبني على بصمة الإطار (q_<hash>) إلى بصمة المحتوى الدلالية الحقيقية (cf_...)
+     * دون إعادة إظهار الفقاعة أو تعطيل دورة السؤال الحالية.
+     */
+    fun promoteQuestionId(provisionalId: String, canonicalId: String) {
+        if (canonicalId.isBlank() || provisionalId == canonicalId) return
+        _state.update { current ->
+            if (current.activeQuestionId.isBlank() || current.activeQuestionId == provisionalId) {
+                current.copy(activeQuestionId = canonicalId)
+            } else {
+                current
+            }
         }
     }
 
@@ -475,20 +528,26 @@ object BubbleStateBus {
             }
         }
         var emitted: BubbleState? = null
-        _state.update {
-            it.copy(
+        _state.update { current ->
+            if (questionId.isNotBlank() &&
+                current.activeQuestionId.isNotBlank() &&
+                current.activeQuestionId != questionId
+            ) {
+                return@update current
+            }
+            current.copy(
                 displayMode = BubbleDisplayMode.WRONG_ALERT,
                 pipelinePhase = PipelinePhase.MONITORING_ANSWER,
                 isQuestionVisible = true,
                 isExpanded = true,
-                activeQuestionId = questionId.ifBlank { it.activeQuestionId },
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
                 stageMessage = "تنبيه إجابة خاطئة",
                 shortAnswerText = alertText,
                 shortAnswerCode = null,
                 isManualInputMode = isManualInput,
                 copyPayload = copyPayload,
                 connectionStatus = BubbleConnectionStatus.READY,
-                updateTick = it.updateTick + 1
+                updateTick = current.updateTick + 1
             ).also { updated -> emitted = updated }
         }
         emitted?.let(::emitStage)
@@ -570,7 +629,8 @@ object BubbleStateBus {
                 shortAnswerText = "",
                 isManualInputMode = false,
                 copyPayload = "",
-                connectionStatus = BubbleConnectionStatus.IDLE
+                connectionStatus = BubbleConnectionStatus.IDLE,
+                updateTick = it.updateTick + 1
             ).also { updated -> emitted = updated }
         }
         emitted?.let(::emitStage)

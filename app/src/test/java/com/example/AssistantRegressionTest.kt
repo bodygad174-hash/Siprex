@@ -875,6 +875,7 @@ class AssistantRegressionTest {
                     )
                 },
                 onDetected = { BubbleStateBus.showQuestionDetected(it) },
+                onQuestionIdResolved = { p, c -> BubbleStateBus.promoteQuestionId(p, c) },
                 onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
                 onSolving = { BubbleStateBus.showSolving(it) },
                 onAnswerReady = { id, r ->
@@ -1022,6 +1023,7 @@ class AssistantRegressionTest {
                 )
             },
             onDetected = { BubbleStateBus.showQuestionDetected(it) },
+            onQuestionIdResolved = { p, c -> BubbleStateBus.promoteQuestionId(p, c) },
             onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
             onSolving = { BubbleStateBus.showSolving(it) },
             onAnswerReady = { id, r -> BubbleStateBus.showOrderedAnswers(r.answers, id) },
@@ -1042,5 +1044,105 @@ class AssistantRegressionTest {
         assertEquals("q_103", FloatingBubbleService.resolveQuickQuestionId("question_2", 103L))
         assertEquals("q_104", FloatingBubbleService.resolveQuickQuestionId("3", 104L))
         assertEquals("cf_abc987", FloatingBubbleService.resolveQuickQuestionId("cf_abc987", 105L))
+    }
+
+    // 25: Bug E — السياسة الموحّدة لاكتشاف السؤال (ترفض وجود منطقة إجابة بدون نص سؤال، وتقبل السؤال الصريح بدون اختيارات)
+    @Test
+    fun `unified detection policy requires explicit question prompt and allows open-ended questions`() {
+        val assistant = GeminiTrainingAssistant()
+
+        // منطقة إجابة فقط بدون نص سؤال -> مرفوض
+        val answerBoxOnly = QuickDetectionResult(
+            hasProgrammingQuestion = true,
+            isKeyboardOpen = false,
+            questionId = "q_empty_box",
+            hasQuestionPrompt = false,
+            hasAnswerAreaOrChoices = true,
+            isChatOrMessagingOrFeed = false
+        )
+        assertFalse(assistant.isValidDetectedQuestion(answerBoxOnly))
+
+        // سؤال تعليمي صريح ومكتمل بدون حقل اختيارات مرئي -> مقبول
+        val openEndedQuestion = QuickDetectionResult(
+            hasProgrammingQuestion = true,
+            isKeyboardOpen = false,
+            questionId = "q_open_ended",
+            hasQuestionPrompt = true,
+            hasAnswerAreaOrChoices = false,
+            isChatOrMessagingOrFeed = false
+        )
+        assertTrue(assistant.isValidDetectedQuestion(openEndedQuestion))
+    }
+
+    // 26: Bug F — ترقية المعرّف المؤقت (q_<hash>) إلى بصمة المحتوى الدلالية الحقيقية (cf_...) داخل runThreeStagePipeline
+    @Test
+    fun `runThreeStagePipeline promotes provisional frame hash id to canonical content fingerprint`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+        var resolvedPair: Pair<String, String>? = null
+        val canonical = "cf_1_semantichash99"
+
+        assistant.runThreeStagePipeline(
+            quickDetection = QuickDetectionResult(
+                hasProgrammingQuestion = true,
+                isKeyboardOpen = false,
+                questionId = "q_999111",
+                quickDetectDurationMs = 40L
+            ),
+            readFn = {
+                QuestionDetectionResult(
+                    hasProgrammingQuestion = true,
+                    readSucceeded = true,
+                    isKeyboardOpen = false,
+                    questionId = canonical,
+                    questions = listOf(ExtractedQuestion(1, "console.log(2 + 2);"))
+                )
+            },
+            solveFn = { d ->
+                assertEquals(canonical, d.questionId)
+                ScreenScanResult(
+                    hasProgrammingQuestion = true,
+                    isKeyboardOpen = false,
+                    isCurrentQuestionAnswered = false,
+                    userAnswerCheck = UserAnswerCheck.NONE,
+                    detectedUserInput = "",
+                    answers = listOf(OrderedBubbleAnswer(1, "4")),
+                    questionFingerprint = d.questionId
+                )
+            },
+            onDetected = { BubbleStateBus.showQuestionDetected(it) },
+            onQuestionIdResolved = { provisionalId, newCanonicalId ->
+                resolvedPair = provisionalId to newCanonicalId
+                BubbleStateBus.promoteQuestionId(provisionalId, newCanonicalId)
+            },
+            onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
+            onSolving = { BubbleStateBus.showSolving(it) },
+            onAnswerReady = { id, r -> BubbleStateBus.showOrderedAnswers(r.answers, id) },
+            onError = { _, _ -> BubbleStateBus.hideForNoQuestion() },
+            isCurrent = { true }
+        )
+
+        assertEquals("q_999111" to canonical, resolvedPair)
+        assertEquals(canonical, BubbleStateBus.state.value.activeQuestionId)
+        assertEquals("الحل: س1 4", BubbleStateBus.state.value.shortAnswerText)
+    }
+
+    // 27: Bug C — تنبيه إجابة خاطئة قديم لمعرّف سؤال سابق لا يستبدل السؤال النشط الجديد
+    @Test
+    fun `stale wrong-answer alert for older questionId cannot override active newer question`() {
+        BubbleStateBus.showQuestionDetected("q_new_active")
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "NEW_42")), "q_new_active")
+
+        BubbleStateBus.showWrongAnswerAlert(
+            expectedDisplay = "OLD_10",
+            copyPayload = "OLD_10",
+            isManualInput = false,
+            explanation = "قديم",
+            questionId = "q_old_stale"
+        )
+
+        val current = BubbleStateBus.state.value
+        assertEquals("q_new_active", current.activeQuestionId)
+        assertEquals(BubbleDisplayMode.ANSWER_READY, current.displayMode)
+        assertEquals("الحل: س1 NEW_42", current.shortAnswerText)
     }
 }

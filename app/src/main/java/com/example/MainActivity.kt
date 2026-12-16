@@ -84,6 +84,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.configureAppCheck
 import com.example.service.BubbleStateBus
+import com.example.service.CaptureConsentState
+import com.example.service.CapturePipelineStatus
 import com.example.service.FloatingBubbleService
 import com.example.service.ScreenCaptureHolder
 import com.example.ui.theme.DarkAmber
@@ -129,8 +131,11 @@ private fun TofasAssistantApp() {
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
     }
-    var hasScreenCapturePermission by remember {
-        mutableStateOf(ScreenCaptureHolder.hasPermission)
+    var hasScreenCaptureConsent by remember {
+        mutableStateOf(ScreenCaptureHolder.hasUsableConsent)
+    }
+    var consentState by remember {
+        mutableStateOf(ScreenCaptureHolder.consentState)
     }
 
     LaunchedEffect(isDarkTheme) {
@@ -153,7 +158,9 @@ private fun TofasAssistantApp() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotificationPermission = checkNotificationPermission(context)
-                hasScreenCapturePermission = ScreenCaptureHolder.hasPermission
+                hasScreenCaptureConsent = ScreenCaptureHolder.hasUsableConsent
+                consentState = ScreenCaptureHolder.consentState
+                ScreenCaptureHolder.isConsentRequestInFlight = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -175,13 +182,18 @@ private fun TofasAssistantApp() {
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        ScreenCaptureHolder.isConsentRequestInFlight = false
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             ScreenCaptureHolder.setProjectionResult(result.resultCode, result.data)
-            hasScreenCapturePermission = true
+            hasScreenCaptureConsent = ScreenCaptureHolder.hasUsableConsent
+            consentState = ScreenCaptureHolder.consentState
             if (Settings.canDrawOverlays(context)) {
                 FloatingBubbleService.start(context)
                 BubbleStateBus.setPreviewVisibleInApp(false)
             }
+        } else {
+            hasScreenCaptureConsent = ScreenCaptureHolder.hasUsableConsent
+            consentState = ScreenCaptureHolder.consentState
         }
     }
 
@@ -200,6 +212,10 @@ private fun TofasAssistantApp() {
     }
 
     fun requestScreenCapturePermission() {
+        if (ScreenCaptureHolder.isConsentRequestInFlight) {
+            return
+        }
+        ScreenCaptureHolder.isConsentRequestInFlight = true
         val manager =
             context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -223,7 +239,7 @@ private fun TofasAssistantApp() {
             requestNotificationPermission()
             return
         }
-        if (!hasScreenCapturePermission) {
+        if (!hasScreenCaptureConsent && !ScreenCaptureHolder.hasUsableConsent) {
             requestScreenCapturePermission()
             return
         }
@@ -231,8 +247,13 @@ private fun TofasAssistantApp() {
         BubbleStateBus.setPreviewVisibleInApp(false)
     }
 
+    val isCaptureActivelyWorking =
+        bubbleState.isServiceRunning && bubbleState.captureStatus == CapturePipelineStatus.ACTIVE_RECEIVING_FRAMES
+    val isCaptureInitializing =
+        bubbleState.captureStatus == CapturePipelineStatus.INITIALIZING ||
+            bubbleState.captureStatus == CapturePipelineStatus.PROJECTION_ACTIVE
     val allPermissionsGranted =
-        hasOverlayPermission && hasNotificationPermission && hasScreenCapturePermission
+        hasOverlayPermission && hasNotificationPermission && (hasScreenCaptureConsent || isCaptureActivelyWorking)
 
     TrainingBubbleTheme(darkTheme = isDarkTheme) {
         val bgGradient = if (isDarkTheme) {
@@ -399,6 +420,13 @@ private fun TofasAssistantApp() {
                                     )
                                     Text(
                                         text = when {
+                                            isCaptureActivelyWorking -> "قراءة الشاشة تعمل"
+                                            isCaptureInitializing -> "جارٍ تهيئة قراءة الشاشة"
+                                            bubbleState.captureStatus == CapturePipelineStatus.FAILED_INIT ||
+                                                bubbleState.captureStatus == CapturePipelineStatus.FAILED_NO_FRAMES ->
+                                                "تعذّر بدء قراءة الشاشة"
+                                            bubbleState.lastStatusMessage.contains("انتهت مدة الجلسة") ->
+                                                "انتهت جلسة المراقبة"
                                             bubbleState.isServiceRunning -> bubbleState.lastStatusMessage
                                             !allPermissionsGranted -> "مطلوب تفعيل الصلاحيات بالأسفل"
                                             else -> "جاهز لتشغيل المراقبة التلقائية"
@@ -451,7 +479,7 @@ private fun TofasAssistantApp() {
                                 PermissionRow(
                                     icon = Icons.Rounded.Layers,
                                     title = "الظهور فوق التطبيقات الأخرى",
-                                    subtitle = if (hasOverlayPermission) "مفعّلة" else "لإظهار الروبوت فوق الأسئلة فقط",
+                                    subtitle = if (hasOverlayPermission) "إذن الظهور فوق التطبيقات مفعّل" else "لإظهار الروبوت فوق الأسئلة فقط",
                                     isGranted = hasOverlayPermission,
                                     actionLabel = "تفعيل",
                                     successColor = successColor,
@@ -466,7 +494,7 @@ private fun TofasAssistantApp() {
                                     PermissionRow(
                                         icon = Icons.Rounded.NotificationsActive,
                                         title = "الإشعارات في الخلفية",
-                                        subtitle = if (hasNotificationPermission) "مفعّلة" else "لإبقاء المراقبة نشطة في الخلفية",
+                                        subtitle = if (hasNotificationPermission) "إذن الإشعارات مفعّل" else "لإبقاء المراقبة نشطة في الخلفية",
                                         isGranted = hasNotificationPermission,
                                         actionLabel = "سماح",
                                         successColor = successColor,
@@ -478,12 +506,25 @@ private fun TofasAssistantApp() {
                                     )
                                 }
 
+                                val captureSubtitle = when {
+                                    isCaptureActivelyWorking -> "قراءة الشاشة تعمل"
+                                    isCaptureInitializing -> "جارٍ تهيئة قراءة الشاشة"
+                                    bubbleState.captureStatus == CapturePipelineStatus.FAILED_INIT ||
+                                        bubbleState.captureStatus == CapturePipelineStatus.FAILED_NO_FRAMES ->
+                                        "تعذّر بدء قراءة الشاشة"
+                                    consentState == CaptureConsentState.CONSUMED ||
+                                        consentState == CaptureConsentState.REVOKED ->
+                                        "موافقة قراءة الشاشة مطلوبة من جديد"
+                                    hasScreenCaptureConsent -> "موافقة قراءة الشاشة جاهزة لبدء التشغيل"
+                                    else -> "موافقة قراءة الشاشة مطلوبة"
+                                }
+
                                 PermissionRow(
                                     icon = Icons.Rounded.RemoveRedEye,
                                     title = "قراءة الشاشة التلقائية",
-                                    subtitle = if (hasScreenCapturePermission) "مفعّلة" else "لكشف الأسئلة وحلّها بالترتيب تلقائياً",
-                                    isGranted = hasScreenCapturePermission,
-                                    actionLabel = "موافقة",
+                                    subtitle = captureSubtitle,
+                                    isGranted = isCaptureActivelyWorking,
+                                    actionLabel = if (isCaptureInitializing) "جارٍ البدء" else "موافقة",
                                     successColor = successColor,
                                     successBg = successBg,
                                     amberColor = amberColor,
