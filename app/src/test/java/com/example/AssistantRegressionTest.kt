@@ -816,4 +816,231 @@ class AssistantRegressionTest {
         assertEquals(futureEndsAt, BubbleStateBus.state.value.sessionEndsAtMillis)
         assertTrue(BubbleStateBus.state.value.isAutoWatchActive)
     }
+
+    // 21: Bug A — معالجة 5 أسئلة متتالية دون تجمّد أو تصادم حتى لو أعاد النموذج نفس المعرّف العام "q1"
+    @Test
+    fun `five sequential distinct questions with generic model id q1 do not collide or freeze`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+        val seenIds = mutableSetOf<String>()
+        val completedIds = mutableSetOf<String>()
+
+        val questionTexts = listOf(
+            "What is the output of console.log(1 + 2)?",
+            "Which loop runs at least once in JavaScript?",
+            "Fix the syntax error in: if x == 5 { print(x) }",
+            "Calculate the value of 3 * (4 + 2) - 5.",
+            "What does arr.push(9) return in JavaScript?"
+        )
+
+        questionTexts.forEachIndexed { index, qText ->
+            val frameHash = 1000L + index
+            val scopedQuickId = FloatingBubbleService.resolveQuickQuestionId("q1", frameHash)
+            assertFalse("Frame-scoped quick ID must not collide for q${index + 1}", scopedQuickId in completedIds)
+
+            val detectionJson = """
+                {
+                  "hasProgrammingQuestion": true,
+                  "isKeyboardOpen": false,
+                  "questionId": "q1",
+                  "primaryCategory": "PROGRAMMING",
+                  "needsBetterCapture": false,
+                  "questions": [
+                    {"number": 1, "questionText": "$qText", "isManualInput": false}
+                  ]
+                }
+            """.trimIndent()
+            val parsedDetection = assistant.parseDetectionResponse(detectionJson)
+            assertTrue(parsedDetection.readSucceeded)
+            assertTrue("Content fingerprint should use cf_ prefix", parsedDetection.questionId.startsWith("cf_"))
+            assertFalse("Distinct question must get unique content fingerprint", parsedDetection.questionId in seenIds)
+            seenIds.add(parsedDetection.questionId)
+
+            val solved = assistant.runThreeStagePipeline(
+                quickDetection = QuickDetectionResult(
+                    hasProgrammingQuestion = true,
+                    isKeyboardOpen = false,
+                    questionId = scopedQuickId,
+                    quickDetectDurationMs = 50L
+                ),
+                readFn = { parsedDetection },
+                solveFn = { d ->
+                    ScreenScanResult(
+                        hasProgrammingQuestion = true,
+                        isKeyboardOpen = false,
+                        isCurrentQuestionAnswered = false,
+                        userAnswerCheck = UserAnswerCheck.NONE,
+                        detectedUserInput = "",
+                        answers = listOf(OrderedBubbleAnswer(1, "ANS_${index + 1}")),
+                        questionFingerprint = d.questionId
+                    )
+                },
+                onDetected = { BubbleStateBus.showQuestionDetected(it) },
+                onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
+                onSolving = { BubbleStateBus.showSolving(it) },
+                onAnswerReady = { id, r ->
+                    BubbleStateBus.showOrderedAnswers(r.answers, id)
+                },
+                onError = { _, _ ->
+                    BubbleStateBus.hideForNoQuestion()
+                },
+                isCurrent = { true }
+            )
+
+            assertEquals("ANS_${index + 1}", solved?.answers?.first()?.shortText)
+            assertEquals("الحل: س1 ANS_${index + 1}", BubbleStateBus.state.value.shortAnswerText)
+            completedIds.add(parsedDetection.questionId)
+            completedIds.add(scopedQuickId)
+            BubbleStateBus.markQuestionCompleted(parsedDetection.questionId)
+        }
+
+        assertEquals(5, seenIds.size)
+        assertEquals(BubbleDisplayMode.HIDDEN, BubbleStateBus.state.value.displayMode)
+        assertEquals(PipelinePhase.COMPLETED, BubbleStateBus.state.value.pipelinePhase)
+    }
+
+    // 22: Bug B — رفض الدردشات والأكواد المعزولة بدون سؤال والإطارات أثناء الكتابة
+    @Test
+    fun `parseQuickDetectionResponse rejects chats isolated code snippets and keyboard frames`() {
+        val assistant = GeminiTrainingAssistant()
+
+        val chatJson = """
+            {
+              "hasProgrammingQuestion": true,
+              "isKeyboardOpen": false,
+              "questionId": "q_chat",
+              "hasQuestionPrompt": true,
+              "hasAnswerAreaOrChoices": false,
+              "isChatOrMessagingOrFeed": true
+            }
+        """.trimIndent()
+        val chatResult = assistant.parseQuickDetectionResponse(chatJson)
+        assertFalse(chatResult.hasProgrammingQuestion)
+        assertFalse(assistant.isValidDetectedQuestion(chatResult))
+
+        val isolatedCodeJson = """
+            {
+              "hasProgrammingQuestion": true,
+              "isKeyboardOpen": false,
+              "questionId": "q_snippet",
+              "hasQuestionPrompt": false,
+              "hasAnswerAreaOrChoices": false,
+              "isChatOrMessagingOrFeed": false
+            }
+        """.trimIndent()
+        val snippetResult = assistant.parseQuickDetectionResponse(isolatedCodeJson)
+        assertFalse(snippetResult.hasProgrammingQuestion)
+        assertFalse(assistant.isValidDetectedQuestion(snippetResult))
+
+        val keyboardJson = """
+            {
+              "hasProgrammingQuestion": true,
+              "isKeyboardOpen": true,
+              "questionId": "q_typing",
+              "hasQuestionPrompt": true,
+              "hasAnswerAreaOrChoices": true,
+              "isChatOrMessagingOrFeed": false
+            }
+        """.trimIndent()
+        val keyboardResult = assistant.parseQuickDetectionResponse(keyboardJson)
+        assertFalse(assistant.isValidDetectedQuestion(keyboardResult))
+
+        val validQuestionJson = """
+            {
+              "hasProgrammingQuestion": true,
+              "isKeyboardOpen": false,
+              "questionId": "q_valid",
+              "hasQuestionPrompt": true,
+              "hasAnswerAreaOrChoices": true,
+              "isChatOrMessagingOrFeed": false
+            }
+        """.trimIndent()
+        val validResult = assistant.parseQuickDetectionResponse(validQuestionJson)
+        assertTrue(validResult.hasProgrammingQuestion)
+        assertTrue(assistant.isValidDetectedQuestion(validResult))
+    }
+
+    // 23: Bug A — التعافي بعد فشل القراءة يعيد الحالة إلى IDLE لاستقبال السؤال التالي
+    @Test
+    fun `error recovery returns pipelinePhase to IDLE and allows next question immediately`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+
+        assistant.runThreeStagePipeline(
+            quickDetection = QuickDetectionResult(
+                hasProgrammingQuestion = true,
+                isKeyboardOpen = false,
+                questionId = "q_fail_1",
+                quickDetectDurationMs = 30L
+            ),
+            readFn = {
+                QuestionDetectionResult(
+                    hasProgrammingQuestion = true,
+                    readSucceeded = false,
+                    isKeyboardOpen = false,
+                    questionId = "q_fail_1",
+                    questions = emptyList(),
+                    errorMessage = "فشل مؤقت"
+                )
+            },
+            solveFn = { error("Should not solve after failed read") },
+            onDetected = { BubbleStateBus.showQuestionDetected(it) },
+            onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
+            onSolving = { BubbleStateBus.showSolving(it) },
+            onAnswerReady = { id, r -> BubbleStateBus.showOrderedAnswers(r.answers, id) },
+            onError = { _, _ -> BubbleStateBus.hideForNoQuestion() },
+            isCurrent = { true }
+        )
+
+        assertEquals(BubbleDisplayMode.HIDDEN, BubbleStateBus.state.value.displayMode)
+        assertEquals(PipelinePhase.IDLE, BubbleStateBus.state.value.pipelinePhase)
+
+        // السؤال التالي يجب أن يبدأ ويُحل بشكل طبيعي فوراً
+        val next = assistant.runThreeStagePipeline(
+            quickDetection = QuickDetectionResult(
+                hasProgrammingQuestion = true,
+                isKeyboardOpen = false,
+                questionId = "q_after_fail",
+                quickDetectDurationMs = 30L
+            ),
+            readFn = {
+                QuestionDetectionResult(
+                    hasProgrammingQuestion = true,
+                    readSucceeded = true,
+                    isKeyboardOpen = false,
+                    questionId = "cf_after_fail",
+                    questions = listOf(ExtractedQuestion(1, "console.log(10);"))
+                )
+            },
+            solveFn = { d ->
+                ScreenScanResult(
+                    hasProgrammingQuestion = true,
+                    isKeyboardOpen = false,
+                    isCurrentQuestionAnswered = false,
+                    userAnswerCheck = UserAnswerCheck.NONE,
+                    detectedUserInput = "",
+                    answers = listOf(OrderedBubbleAnswer(1, "10")),
+                    questionFingerprint = d.questionId
+                )
+            },
+            onDetected = { BubbleStateBus.showQuestionDetected(it) },
+            onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
+            onSolving = { BubbleStateBus.showSolving(it) },
+            onAnswerReady = { id, r -> BubbleStateBus.showOrderedAnswers(r.answers, id) },
+            onError = { _, _ -> BubbleStateBus.hideForNoQuestion() },
+            isCurrent = { true }
+        )
+
+        assertEquals("10", next?.answers?.first()?.shortText)
+        assertEquals(BubbleDisplayMode.ANSWER_READY, BubbleStateBus.state.value.displayMode)
+        assertEquals(PipelinePhase.SOLUTION_READY, BubbleStateBus.state.value.pipelinePhase)
+    }
+
+    // 24: resolveQuickQuestionId يمنع تصادم المعرّفات العامة ويحافظ على البصمات الفريدة
+    @Test
+    fun `resolveQuickQuestionId scopes generic ids by frameHash and preserves content fingerprints`() {
+        assertEquals("q_101", FloatingBubbleService.resolveQuickQuestionId("", 101L))
+        assertEquals("q_102", FloatingBubbleService.resolveQuickQuestionId("q1", 102L))
+        assertEquals("q_103", FloatingBubbleService.resolveQuickQuestionId("question_2", 103L))
+        assertEquals("q_104", FloatingBubbleService.resolveQuickQuestionId("3", 104L))
+        assertEquals("cf_abc987", FloatingBubbleService.resolveQuickQuestionId("cf_abc987", 105L))
+    }
 }

@@ -114,6 +114,7 @@ class FloatingBubbleService : Service() {
     private var lockedAnswerCount: Int = 0
     private val completedQuestionIds = mutableSetOf<String>()
     private var consecutiveErrors: Int = 0
+    private var consecutiveNonQuestionFrames: Int = 0
     private var lastAnalyzedFrameHash: Long = 0L
     private var pendingFrameHash: Long = 0L
     private var pendingFrameStableSinceMs: Long = 0L
@@ -493,9 +494,24 @@ class FloatingBubbleService : Service() {
                         }
                         keyboardPaused = false
 
-                        if (!quickDetect.hasProgrammingQuestion) {
-                            // إطار غير مهم أو لا يحتوي على سؤال برمجة: لا نُلغي سؤالاً نشطاً ولا نُظهر الفقاعة
+                        if (!geminiSolver.isValidDetectedQuestion(quickDetect)) {
+                            // إطار غير مهم أو دردشة أو كود معزول بدون سؤال: نراقب استمرار الخروج من صفحة السؤال لإبطال الحالة القديمة بأمان
+                            consecutiveNonQuestionFrames++
                             lastAnalyzedFrameHash = currentHash
+                            val isActivelySolving = activePipelineJob?.isActive == true
+                            if (consecutiveNonQuestionFrames >= NON_QUESTION_CLEAR_THRESHOLD && !isActivelySolving) {
+                                val hadLockedOrCached = lockedQuestionFingerprint.isNotEmpty() ||
+                                    cachedDetection != null ||
+                                    BubbleStateBus.state.value.pipelinePhase != PipelinePhase.IDLE
+                                if (hadLockedOrCached) {
+                                    solutionAutoHideJob?.cancel()
+                                    wrongAlertAutoHideJob?.cancel()
+                                    clearQuestionLock()
+                                    if (currentMode != BubbleDisplayMode.ERROR) {
+                                        BubbleStateBus.hideForNoQuestion()
+                                    }
+                                }
+                            }
                             val hasActiveValidQuestion = lockedQuestionFingerprint.isNotEmpty() || (
                                 activeId.isNotEmpty() &&
                                     BubbleStateBus.state.value.pipelinePhase != PipelinePhase.IDLE &&
@@ -508,7 +524,8 @@ class FloatingBubbleService : Service() {
                             continue
                         }
 
-                        val detectedId = quickDetect.questionId.ifBlank { "q_$currentHash" }
+                        consecutiveNonQuestionFrames = 0
+                        val detectedId = resolveQuickQuestionId(quickDetect.questionId, currentHash)
 
                         // السؤال مكتمل بالفعل (أجاب الطالب إجابة صحيحة) -> تجاهل تام وانتظار سؤال جديد
                         if (detectedId in completedQuestionIds) {
@@ -614,11 +631,16 @@ class FloatingBubbleService : Service() {
                         // تم التأكد من ظهور سؤال برمجة جديد -> إلغاء المهمة السابقة وبدء الدورة من الخطوة 1
                         solutionAutoHideJob?.cancel()
                         wrongAlertAutoHideJob?.cancel()
+                        if (cachedDetectionHash != currentHash) {
+                            cachedDetection = null
+                            cachedDetectionHash = 0L
+                        }
                         val generation = ++pipelineGeneration
                         activePipelineJob?.cancel()
-                        val isLockedOnQuestion = false
                         val activeHint: String? = null
 
+                        // نسخة مستقلة للقراءة لمنع إعادة تدوير الـ Bitmap أثناء عمل Coroutine أخرى
+                        val readBitmapCopy = bitmapCopy.copy(bitmapCopy.config ?: Bitmap.Config.ARGB_8888, false)
                         recycleInFinally = false
                         val pipelineJob = serviceScope.launch {
                             var detectMs = quickDetect.quickDetectDurationMs
@@ -633,7 +655,7 @@ class FloatingBubbleService : Service() {
                                             cached.copy(questionId = quick.questionId, detectDurationMs = 0L)
                                         } else {
                                             val fresh = geminiSolver.readQuestionText(
-                                                screenshot = bitmapCopy,
+                                                screenshot = readBitmapCopy,
                                                 knownQuestionId = quick.questionId
                                             )
                                             if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
@@ -691,7 +713,11 @@ class FloatingBubbleService : Service() {
                                         if (generation == pipelineGeneration) {
                                             Log.w(TAG, "Pipeline silent error for $qId: $message")
                                             BubbleStateBus.setDiagnosticStatus(message)
-                                            BubbleStateBus.hideAndMonitorAnswer(qId)
+                                            if (lockedQuestionFingerprint.isEmpty()) {
+                                                BubbleStateBus.hideForNoQuestion()
+                                            } else {
+                                                BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
+                                            }
                                         }
                                     },
                                     isCurrent = { generation == pipelineGeneration && isActive }
@@ -711,7 +737,11 @@ class FloatingBubbleService : Service() {
                                 lastAnalyzedFrameHash = 0L
                                 pendingFrameHash = 0L
                                 BubbleStateBus.setDiagnosticStatus("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
-                                BubbleStateBus.hideAndMonitorAnswer()
+                                if (lockedQuestionFingerprint.isEmpty()) {
+                                    BubbleStateBus.hideForNoQuestion()
+                                } else {
+                                    BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
+                                }
                                 nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                             } catch (e: CancellationException) {
                                 throw e
@@ -725,17 +755,33 @@ class FloatingBubbleService : Service() {
                                     lastAnalyzedFrameHash = 0L
                                     pendingFrameHash = 0L
                                     BubbleStateBus.setDiagnosticStatus("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
-                                    BubbleStateBus.hideAndMonitorAnswer()
+                                    if (lockedQuestionFingerprint.isEmpty()) {
+                                        BubbleStateBus.hideForNoQuestion()
+                                    } else {
+                                        BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
+                                    }
                                     nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
                                 } else {
                                     Log.e(TAG, "Three-stage pipeline non-transient error — pausing retries for this frame", e)
                                     lastAnalyzedFrameHash = currentHash
                                     BubbleStateBus.setDiagnosticStatus("تعذّر التحقق من الاتصال أو الصلاحية")
-                                    BubbleStateBus.hideAndMonitorAnswer()
+                                    if (lockedQuestionFingerprint.isEmpty()) {
+                                        BubbleStateBus.hideForNoQuestion()
+                                    } else {
+                                        BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
+                                    }
                                     nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                                 }
                             } finally {
-                                bitmapCopy.recycle()
+                                if (generation == pipelineGeneration) {
+                                    activePipelineJob = null
+                                }
+                                if (!readBitmapCopy.isRecycled) {
+                                    readBitmapCopy.recycle()
+                                }
+                                if (!bitmapCopy.isRecycled) {
+                                    bitmapCopy.recycle()
+                                }
                             }
                         }
                         activePipelineJob = pipelineJob
@@ -915,6 +961,7 @@ class FloatingBubbleService : Service() {
         pendingWrongAttemptKey = ""
         cachedDetectionHash = 0L
         cachedDetection = null
+        consecutiveNonQuestionFrames = 0
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1405,6 +1452,22 @@ class FloatingBubbleService : Service() {
             if (newQuestionId.isBlank()) return false
             if (activeQuestionId.isBlank()) return false
             return newQuestionId != activeQuestionId
+        }
+
+        internal const val NON_QUESTION_CLEAR_THRESHOLD = 2
+
+        private val GENERIC_QUESTION_ID_REGEX = Regex("^(q|question|prob|problem|item|task)?[_-]?\\d+$", RegexOption.IGNORE_CASE)
+
+        /**
+         * يمنع تصادم المعرّفات العامة التي قد يعيدها النموذج (مثل "q1" أو "question_1") بين أسئلة مختلفة.
+         * إذا كان المعرّف عاماً أو فارغاً نُقيّده ببصمة الإطار الحالي لضمان دورة حياة مستقلة لكل سؤال.
+         */
+        internal fun resolveQuickQuestionId(rawId: String, frameHash: Long): String {
+            val trimmed = rawId.trim()
+            if (trimmed.isEmpty() || GENERIC_QUESTION_ID_REGEX.matches(trimmed)) {
+                return "q_$frameHash"
+            }
+            return trimmed
         }
 
         internal fun computeExponentialBackoffMs(

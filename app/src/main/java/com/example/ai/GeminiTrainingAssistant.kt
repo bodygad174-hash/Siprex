@@ -67,7 +67,10 @@ data class QuickDetectionResult(
     val isKeyboardOpen: Boolean,
     val questionId: String,
     val quickDetectDurationMs: Long = 0L,
-    val modelUsed: String = ""
+    val modelUsed: String = "",
+    val hasQuestionPrompt: Boolean = hasProgrammingQuestion,
+    val hasAnswerAreaOrChoices: Boolean = hasProgrammingQuestion,
+    val isChatOrMessagingOrFeed: Boolean = false
 )
 
 data class QuestionDetectionResult(
@@ -113,17 +116,26 @@ class GeminiTrainingAssistant(
     internal val metrics: PipelineMetrics = PipelineMetrics()
 ) {
 
-    // ---------- المرحلة 1: Quick Detect فقط (بأقل زمن ممكن قبل قراءة النص) ----------
+    // ---------- المرحلة 1: Quick Detect صارم (يرفض المحادثات والكود المعزول) ----------
     private val quickDetectSchema = Schema.obj(
         properties = mapOf(
             "hasProgrammingQuestion" to Schema.boolean(
-                description = "true فقط إذا ظهر سؤال برمجة واضح ومكتمل على الشاشة (JS، HTML، CSS، كود، متغيرات، حلقات، دوال، مصفوفات)."
+                description = "true فقط إذا ظهر سؤال برمجة أو تدريب تعليمي حقيقي ومكتمل بسياق واضح، وليس محادثة أو كوداً معزولاً أو منشوراً عادياً."
             ),
             "isKeyboardOpen" to Schema.boolean(
                 description = "true إذا كانت لوحة المفاتيح مفتوحة حالياً."
             ),
             "questionId" to Schema.string(
-                description = "معرّف نصي قصير وثابت يميز السؤال الحالي عن غيره."
+                description = "معرّف نصي قصير يصف محتوى السؤال المحدد (مثل q_js_slice_alex) وليس رقماً عاماً مثل q1."
+            ),
+            "hasQuestionPrompt" to Schema.boolean(
+                description = "true فقط إذا وجد نص سؤال صريح أو طلب حل/حساب/اختيار/تصحيح واضح."
+            ),
+            "hasAnswerAreaOrChoices" to Schema.boolean(
+                description = "true إذا وجدت اختيارات متعددة أو حقل إدخال إجابة أو زر تحقق/إرسال."
+            ),
+            "isChatOrMessagingOrFeed" to Schema.boolean(
+                description = "true إذا كانت الشاشة محادثة/رسائل، خلاصة اجتماعية، إشعارات، إعدادات أو تطبيقاً عادياً ليس صفحة سؤال."
             )
         )
     )
@@ -277,9 +289,12 @@ class GeminiTrainingAssistant(
             modelName = spec.modelId,
             systemInstruction = content {
                 text(
-                    "مهمتك الوحيدة والفورية: قرر بسرعة فائقة إن كان هناك سؤال برمجة أو تدريب تعليمي واضح ومكتمل على الشاشة " +
-                        "(برمجة/JS/HTML/CSS/رياضيات/علوم/اختيار من متعدد) وهل لوحة المفاتيح مفتوحة. " +
-                        "لا تستخرج النص ولا تحل السؤال."
+                    "مهمتك الوحيدة والفورية: تحقّق بصرامة إن كانت الشاشة تعرض سؤالاً تعليمياً أو برمجياً حقيقياً ومكتملاً.\n" +
+                        "- أعد hasProgrammingQuestion = false فوراً إذا كانت الشاشة: محادثة/تطبيق مراسلة، رسالة تحتوي على كلمة برمجية أو مقطع كود معزول، صفحة ويب عادية، إشعاراً، قائمة، أو سؤالاً ناقصاً غير واضح.\n" +
+                        "- أعد isChatOrMessagingOrFeed = true لأي شاشة محادثة أو رسائل أو منشورات اجتماعية.\n" +
+                        "- أعد hasProgrammingQuestion = true فقط عند وجود سياق سؤال صريح (hasQuestionPrompt) ومحتوى كافٍ ومكتمل مع اختيارات أو منطقة إجابة (hasAnswerAreaOrChoices).\n" +
+                        "- إذا كنت غير متأكد، أعد hasProgrammingQuestion = false.\n" +
+                        "- لا تستخرج النص ولا تحل السؤال."
                 )
             },
             generationConfig = generationConfig {
@@ -765,6 +780,32 @@ class GeminiTrainingAssistant(
         )
     }
 
+    /**
+     * تحقّق محافظ يمنع الإنذارات الكاذبة في تطبيقات المحادثة والشاشات العادية دون أي قائمة سوداء بأسماء التطبيقات.
+     */
+    internal fun isValidDetectedQuestion(quick: QuickDetectionResult): Boolean {
+        if (!quick.hasProgrammingQuestion) return false
+        if (quick.isKeyboardOpen) return false
+        if (quick.isChatOrMessagingOrFeed) return false
+        if (!quick.hasQuestionPrompt && !quick.hasAnswerAreaOrChoices) return false
+        return true
+    }
+
+    /**
+     * بصمة محتوى ثابتة ومستقلة عن المعرّفات العامة التي قد يعيدها النموذج (مثل "q1").
+     */
+    internal fun buildContentFingerprint(questions: List<ExtractedQuestion>): String {
+        if (questions.isEmpty()) return ""
+        val normalized = questions
+            .sortedBy { it.number }
+            .joinToString("|") { q ->
+                val cleanText = q.questionText.lowercase().replace(Regex("\\s+"), " ").trim()
+                "${q.number}:$cleanText"
+            }
+        val hash = normalized.fold(1125899906842597L) { acc, ch -> acc * 31L + ch.code }
+        return "cf_${questions.size}_${java.lang.Long.toUnsignedString(hash, 36)}"
+    }
+
     internal fun parseQuickDetectionResponse(rawResponse: String): QuickDetectionResult {
         val trimmed = rawResponse.trim()
         if (trimmed.isBlank()) {
@@ -776,11 +817,20 @@ class GeminiTrainingAssistant(
             Log.w(TAG, "Invalid quick detection JSON", e)
             return QuickDetectionResult(false, false, "")
         }
-        return QuickDetectionResult(
-            hasProgrammingQuestion = json.optBoolean("hasProgrammingQuestion", false),
-            isKeyboardOpen = json.optBoolean("isKeyboardOpen", false),
-            questionId = json.optString("questionId", "").trim()
+        val rawHasQ = json.optBoolean("hasProgrammingQuestion", false)
+        val isKeyboardOpen = json.optBoolean("isKeyboardOpen", false)
+        val isChat = json.optBoolean("isChatOrMessagingOrFeed", false)
+        val hasPrompt = if (json.has("hasQuestionPrompt")) json.optBoolean("hasQuestionPrompt", false) else rawHasQ
+        val hasChoices = if (json.has("hasAnswerAreaOrChoices")) json.optBoolean("hasAnswerAreaOrChoices", false) else rawHasQ
+        val parsed = QuickDetectionResult(
+            hasProgrammingQuestion = rawHasQ,
+            isKeyboardOpen = isKeyboardOpen,
+            questionId = json.optString("questionId", "").trim(),
+            hasQuestionPrompt = hasPrompt,
+            hasAnswerAreaOrChoices = hasChoices,
+            isChatOrMessagingOrFeed = isChat
         )
+        return parsed.copy(hasProgrammingQuestion = isValidDetectedQuestion(parsed))
     }
 
     internal fun parseDetectionResponse(rawResponse: String): QuestionDetectionResult {
@@ -847,9 +897,8 @@ class GeminiTrainingAssistant(
         val sorted = extracted.sortedBy { it.number }
         val hasQ = json.optBoolean("hasProgrammingQuestion", false) || sorted.isNotEmpty()
         val readOk = sorted.isNotEmpty() && !needsBetterCapture
-        val resolvedId = rawId.ifBlank {
-            if (sorted.isNotEmpty()) sorted.joinToString("|") { "q${it.number}:${it.questionText.hashCode()}" } else ""
-        }
+        val contentFingerprint = buildContentFingerprint(sorted)
+        val resolvedId = contentFingerprint.ifBlank { rawId }
 
         val errMsg = when {
             needsBetterCapture -> "جزء من السؤال غير واضح — يرجى تقريب الشاشة وإعادة الالتقاط"
