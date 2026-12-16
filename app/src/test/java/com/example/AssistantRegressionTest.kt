@@ -16,7 +16,9 @@ import com.example.service.BubbleDisplayMode
 import com.example.service.BubbleStateBus
 import com.example.service.FloatingBubbleService
 import com.example.service.OrderedBubbleAnswer
+import androidx.test.core.app.ApplicationProvider
 import com.example.service.PipelinePhase
+import com.example.service.SessionPreferences
 import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -773,5 +775,45 @@ class AssistantRegressionTest {
         )
         assertFalse(newAttempt.first)
         assertEquals("99", newAttempt.second)
+    }
+
+    // 20: حفظ الجلسة المستمرة، تطبيع المدة (1..72 ساعة)، ومنع إعادة تشغيل جلسة منتهية
+    @Test
+    fun `SessionPreferences supports configurable durations and clears expired sessions safely`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        assertEquals(1, SessionPreferences.normalizeDurationHours(0))
+        assertEquals(12, SessionPreferences.normalizeDurationHours(12))
+        assertEquals(24, SessionPreferences.normalizeDurationHours(24))
+        assertEquals(48, SessionPreferences.normalizeDurationHours(48))
+        assertEquals(72, SessionPreferences.normalizeDurationHours(120))
+
+        val now = 1_000_000L
+        assertTrue(SessionPreferences.isSessionExpired(null, now))
+        assertTrue(SessionPreferences.isSessionExpired(0L, now))
+        assertTrue(SessionPreferences.isSessionExpired(now - 1L, now))
+        assertTrue(SessionPreferences.isSessionExpired(now, now))
+        assertFalse(SessionPreferences.isSessionExpired(now + 60_000L, now))
+
+        // جلسة منتهية مخزنة -> يجب تنظيفها عند إعادة فتح التطبيق وعدم تفعيل المراقبة تلقائياً
+        SessionPreferences.saveSessionDurationHours(context, 48)
+        SessionPreferences.saveSessionEndsAtMillis(context, System.currentTimeMillis() - 5_000L)
+        SessionPreferences.saveMonitoringActive(context, true)
+
+        BubbleStateBus.initFromPrefs(context)
+        assertEquals(48, BubbleStateBus.state.value.sessionDurationHours)
+        assertEquals(null, BubbleStateBus.state.value.sessionEndsAtMillis)
+        assertFalse(BubbleStateBus.state.value.isAutoWatchActive)
+        assertFalse(SessionPreferences.loadMonitoringActive(context))
+        assertEquals(0L, SessionPreferences.loadRawSessionEndsAtMillis(context))
+
+        // جلسة نشطة غير منتهية -> يجب استعادة حالتها كاملة
+        val futureEndsAt = System.currentTimeMillis() + 3_600_000L
+        SessionPreferences.saveSessionEndsAtMillis(context, futureEndsAt)
+        SessionPreferences.saveMonitoringActive(context, true)
+
+        BubbleStateBus.initFromPrefs(context)
+        assertEquals(futureEndsAt, BubbleStateBus.state.value.sessionEndsAtMillis)
+        assertTrue(BubbleStateBus.state.value.isAutoWatchActive)
     }
 }

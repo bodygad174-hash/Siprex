@@ -84,11 +84,15 @@ class FloatingBubbleService : Service() {
     private var cairoTypeface: Typeface? = null
 
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var scanJob: Job? = null
+    private var sessionExpiryJob: Job? = null
+    @Volatile
+    private var isStoppingCapture: Boolean = false
 
     @Volatile
     private var latestFrame: Bitmap? = null
@@ -127,6 +131,10 @@ class FloatingBubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         BubbleStateBus.initFromPrefs(this)
+        if (isPersistedSessionExpired()) {
+            handleSessionExpired()
+            return
+        }
         startForegroundNotification()
         if (!Settings.canDrawOverlays(this)) {
             BubbleStateBus.setServiceRunning(false)
@@ -137,32 +145,90 @@ class FloatingBubbleService : Service() {
         createBubbleView()
         observeBubbleState()
         BubbleStateBus.setServiceRunning(true)
+        SessionPreferences.loadActiveSessionEndsAtMillis(this)?.let { endsAt ->
+            scheduleSessionExpiryWatcher(endsAt)
+        }
         startScreenWatchingIfPermitted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stopScreenWatching()
+            SessionPreferences.clearExpiredSession(this)
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (isPersistedSessionExpired()) {
+            handleSessionExpired()
+            return START_NOT_STICKY
+        }
+        val activeEndsAt = SessionPreferences.loadActiveSessionEndsAtMillis(this)
+        if (activeEndsAt != null) {
+            scheduleSessionExpiryWatcher(activeEndsAt)
         }
         if (scanJob?.isActive != true) {
             if (ScreenCaptureHolder.hasPermission) {
                 startScreenWatchingIfPermitted()
             } else {
-                BubbleStateBus.setAutoWatchActive(false)
-                BubbleStateBus.setDiagnosticStatus("يلزم إعادة منح إذن قراءة الشاشة")
+                // في Android 14+ لا يمكن استعادة رمز MediaProjection بعد موت العملية؛
+                // نحفظ حالة الجلسة النشطة ونبلّغ المستخدم بوضوح دون الادعاء بأن التصوير يعمل.
+                val status = if (activeEndsAt != null) {
+                    "يلزم إعادة منح إذن قراءة الشاشة لاستئناف الجلسة"
+                } else {
+                    "يلزم منح إذن قراءة الشاشة"
+                }
+                BubbleStateBus.setDiagnosticStatus(status)
+                updateNotification(status)
             }
         }
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // إبقاء الخدمة الأمامية ومشاركة الشاشة شغالين عند مسح التطبيق من التطبيقات المفتوحة (Recents)
-        startForegroundNotification()
-        if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
-            startScreenWatchingIfPermitted()
+        // إبقاء الخدمة الأمامية ومشاركة الشاشة شغالين عند إزالة التطبيق من Recent Apps / Clear All
+        if (isPersistedSessionExpired()) {
+            handleSessionExpired()
+        } else {
+            startForegroundNotification()
+            SessionPreferences.loadActiveSessionEndsAtMillis(this)?.let { endsAt ->
+                scheduleSessionExpiryWatcher(endsAt)
+            }
+            if (scanJob?.isActive != true && ScreenCaptureHolder.hasPermission) {
+                startScreenWatchingIfPermitted()
+            }
         }
         super.onTaskRemoved(rootIntent)
+    }
+
+    private fun isPersistedSessionExpired(): Boolean {
+        val rawEndsAt = SessionPreferences.loadRawSessionEndsAtMillis(this)
+        return rawEndsAt > 0L && SessionPreferences.isSessionExpired(rawEndsAt)
+    }
+
+    private fun scheduleSessionExpiryWatcher(endsAtMillis: Long) {
+        sessionExpiryJob?.cancel()
+        val remainingMs = (endsAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+        sessionExpiryJob = serviceScope.launch {
+            if (remainingMs > 0L) {
+                delay(remainingMs)
+            }
+            handleSessionExpired()
+        }
+    }
+
+    private fun handleSessionExpired() {
+        val sessionHours = BubbleStateBus.state.value.sessionDurationHours
+        val expiredMsg = "انتهت مدة الجلسة (${sessionHours} ساعة)"
+        BubbleStateBus.setDiagnosticStatus(expiredMsg)
+        stopScreenWatching()
+        SessionPreferences.clearExpiredSession(this)
+        BubbleStateBus.setServiceRunning(false)
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+        stopSelf()
     }
 
     private fun startForegroundNotification() {
@@ -233,6 +299,9 @@ class FloatingBubbleService : Service() {
 
     @SuppressLint("WrongConstant")
     private fun startScreenWatchingIfPermitted() {
+        if (mediaProjection != null && scanJob?.isActive == true) {
+            return
+        }
         val code = ScreenCaptureHolder.resultCode ?: return
         val data = ScreenCaptureHolder.resultData ?: return
 
@@ -248,13 +317,17 @@ class FloatingBubbleService : Service() {
                 return
             }
 
-            projection.registerCallback(object : MediaProjection.Callback() {
+            val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
-                    stopScreenWatching()
-                    ScreenCaptureHolder.clear()
-                    BubbleStateBus.setDiagnosticStatus("توقفت مشاركة الشاشة")
+                    if (!isStoppingCapture) {
+                        ScreenCaptureHolder.clear()
+                        stopScreenWatching()
+                        BubbleStateBus.setDiagnosticStatus("توقفت مشاركة الشاشة")
+                    }
                 }
-            }, Handler(Looper.getMainLooper()))
+            }
+            projectionCallback = callback
+            projection.registerCallback(callback, Handler(Looper.getMainLooper()))
 
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
@@ -340,17 +413,15 @@ class FloatingBubbleService : Service() {
             BubbleStateBus.hideForNoQuestion()
             BubbleStateBus.setDiagnosticStatus("يراقب الشاشة (${sessionHours} ساعة)")
             updateNotification("يراقب الشاشة (${sessionHours} ساعة)")
+            scheduleSessionExpiryWatcher(sessionEndsAtMillis)
 
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
             scanJob = serviceScope.launch {
                 while (isActive) {
                     val endsAt = BubbleStateBus.state.value.sessionEndsAtMillis ?: sessionEndsAtMillis
-                    if (System.currentTimeMillis() >= endsAt) {
-                        val expiredMsg = "انتهت مدة الجلسة (${sessionHours} ساعة)"
-                        BubbleStateBus.setDiagnosticStatus(expiredMsg)
-                        updateNotification(expiredMsg)
-                        stopSelf()
+                    if (SessionPreferences.isSessionExpired(endsAt)) {
+                        handleSessionExpired()
                         break
                     }
 
@@ -732,32 +803,54 @@ class FloatingBubbleService : Service() {
         activePipelineJob?.cancel()
         activePipelineJob = null
         solutionAutoHideJob?.cancel()
-        solutionAutoHideJob = null
-        wrongAlertAutoHideJob?.cancel()
-        wrongAlertAutoHideJob = null
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
-        synchronized(frameLock) {
-            latestFrame?.recycle()
-            latestFrame = null
+        isStoppingCapture = true
+        try {
+            sessionExpiryJob?.cancel()
+            sessionExpiryJob = null
+            solutionAutoHideJob?.cancel()
+            solutionAutoHideJob = null
+            wrongAlertAutoHideJob?.cancel()
+            wrongAlertAutoHideJob = null
+            virtualDisplay?.release()
+            virtualDisplay = null
+            imageReader?.close()
+            imageReader = null
+            captureThread?.quitSafely()
+            captureThread = null
+            captureHandler = null
+            synchronized(frameLock) {
+                latestFrame?.recycle()
+                latestFrame = null
+            }
+            lastFrameCapturedAtMs = 0L
+            lastAnalyzedFrameHash = 0L
+            pendingFrameHash = 0L
+            pendingFrameStableSinceMs = 0L
+            keyboardPaused = false
+            completedQuestionIds.clear()
+            clearQuestionLock()
+            val proj = mediaProjection
+            val cb = projectionCallback
+            mediaProjection = null
+            projectionCallback = null
+            if (proj != null) {
+                if (cb != null) {
+                    try {
+                        proj.unregisterCallback(cb)
+                    } catch (_: Exception) {
+                    }
+                }
+                try {
+                    proj.stop()
+                } catch (_: Exception) {
+                }
+            }
+            BubbleStateBus.setAutoWatchActive(false)
+            BubbleStateBus.setSessionEndsAtMillis(null)
+            BubbleStateBus.hideForNoQuestion()
+        } finally {
+            isStoppingCapture = false
         }
-        lastFrameCapturedAtMs = 0L
-        lastAnalyzedFrameHash = 0L
-        pendingFrameHash = 0L
-        pendingFrameStableSinceMs = 0L
-        keyboardPaused = false
-        completedQuestionIds.clear()
-        clearQuestionLock()
-        mediaProjection?.stop()
-        mediaProjection = null
-        BubbleStateBus.setAutoWatchActive(false)
-        BubbleStateBus.setSessionEndsAtMillis(null)
-        BubbleStateBus.hideForNoQuestion()
     }
 
     private fun lockAndShowAnswer(questionId: String, answers: List<OrderedBubbleAnswer>) {

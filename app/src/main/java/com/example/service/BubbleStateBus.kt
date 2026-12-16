@@ -122,13 +122,18 @@ object BubbleStateBus {
         appContext = ctx
         val savedDark = SessionPreferences.loadDarkTheme(ctx)
         val savedHours = SessionPreferences.loadSessionDurationHours(ctx)
+        val rawEndsAt = SessionPreferences.loadRawSessionEndsAtMillis(ctx)
         val savedEndsAt = SessionPreferences.loadActiveSessionEndsAtMillis(ctx)
+        if (rawEndsAt > 0L && savedEndsAt == null) {
+            // تنظيف الجلسة المنتهية من التخزين لمنع إعادة تشغيلها تلقائياً
+            SessionPreferences.clearExpiredSession(ctx)
+        }
         val savedMonitoring = SessionPreferences.loadMonitoringActive(ctx) && savedEndsAt != null
         _state.update {
             it.copy(
                 isDarkTheme = savedDark,
                 sessionDurationHours = savedHours,
-                sessionEndsAtMillis = savedEndsAt ?: it.sessionEndsAtMillis,
+                sessionEndsAtMillis = savedEndsAt,
                 isAutoWatchActive = if (it.isServiceRunning) it.isAutoWatchActive else savedMonitoring
             )
         }
@@ -161,7 +166,7 @@ object BubbleStateBus {
     }
 
     fun setSessionDurationHours(hours: Int) {
-        val normalized = if (hours == 48) 48 else 24
+        val normalized = SessionPreferences.normalizeDurationHours(hours)
         appContext?.let { SessionPreferences.saveSessionDurationHours(it, normalized) }
         _state.update { it.copy(sessionDurationHours = normalized) }
     }
