@@ -24,6 +24,8 @@ import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "GeminiVisionSolver"
+private const val QUICK_DETECT_PRIMARY_TIMEOUT_MS = 6_000L
+private const val QUICK_DETECT_FALLBACK_TIMEOUT_MS = 9_000L
 private const val DETECT_PRIMARY_TIMEOUT_MS = 10_000L
 private const val DETECT_FALLBACK_TIMEOUT_MS = 14_000L
 private const val SOLVE_PRIMARY_TIMEOUT_MS = 16_000L
@@ -56,6 +58,13 @@ data class ExtractedQuestion(
     val isManualInput: Boolean = false
 )
 
+data class QuickDetectionResult(
+    val hasProgrammingQuestion: Boolean,
+    val isKeyboardOpen: Boolean,
+    val questionId: String,
+    val quickDetectDurationMs: Long = 0L
+)
+
 data class QuestionDetectionResult(
     val hasProgrammingQuestion: Boolean,
     val readSucceeded: Boolean,
@@ -85,7 +94,22 @@ data class ScreenScanResult(
  */
 class GeminiTrainingAssistant {
 
-    // ---------- المرحلة 1: Detect & Read ----------
+    // ---------- المرحلة 1: Quick Detect فقط (بأقل زمن ممكن قبل قراءة النص) ----------
+    private val quickDetectSchema = Schema.obj(
+        properties = mapOf(
+            "hasProgrammingQuestion" to Schema.boolean(
+                description = "true فقط إذا ظهر سؤال برمجة واضح ومكتمل على الشاشة (JS، HTML، CSS، كود، متغيرات، حلقات، دوال، مصفوفات)."
+            ),
+            "isKeyboardOpen" to Schema.boolean(
+                description = "true إذا كانت لوحة المفاتيح مفتوحة حالياً."
+            ),
+            "questionId" to Schema.string(
+                description = "معرّف نصي قصير وثابت يميز السؤال الحالي عن غيره."
+            )
+        )
+    )
+
+    // ---------- المرحلة 2: Read Question Text ----------
     private val detectSchema = Schema.obj(
         properties = mapOf(
             "hasProgrammingQuestion" to Schema.boolean(
@@ -200,7 +224,35 @@ class GeminiTrainingAssistant {
             }
         )
 
-    // Detect & Read: سريع جداً (gemini-3.5-flash-lite MINIMAL -> احتياطي gemini-4-hydrogen LOW)
+    private fun createQuickDetectModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = content {
+                text(
+                    "مهمتك الوحيدة والفورية: قرر بسرعة فائقة إن كان هناك سؤال برمجة واضح ومكتمل على الشاشة " +
+                        "(JS/HTML/CSS/كود/منطق برمجي) وهل لوحة المفاتيح مفتوحة. " +
+                        "لا تستخرج النص ولا تحل السؤال."
+                )
+            },
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = quickDetectSchema
+                maxOutputTokens = 256
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            }
+        )
+
+    // Quick Detect: أسرع استجابة ممكنة لإظهار فقاعة «تم اكتشاف سؤال برمجة» فوراً
+    private val primaryQuickDetectModel by lazy {
+        createQuickDetectModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    }
+    private val fallbackQuickDetectModel by lazy {
+        createQuickDetectModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    }
+
+    // Read Question Text: سريع ودقيق لاستخراج النص الكامل دون حل
     private val primaryDetectModel by lazy {
         createDetectModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
     }
@@ -208,7 +260,7 @@ class GeminiTrainingAssistant {
         createDetectModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
-    // Solve: سريع ودقيق بدون MEDIUM/HIGH المبطئ (gemini-4-hydrogen LOW -> احتياطي gemini-3.5-flash-lite LOW)
+    // Solve: سريع ودقيق على النص فقط دون إعادة إرسال الصورة
     private val primarySolveModel by lazy {
         createSolveModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
@@ -290,14 +342,59 @@ class GeminiTrainingAssistant {
     }
 
     /**
-     * المرحلة 1: اكتشاف وجود سؤال برمجة وقراءة نصه فقط (سريع جداً).
+     * المرحلة 1 (منفصلة تماماً): اكتشاف سريع جداً لوجود سؤال برمجة فقط —
+     * تُستدعى لإظهار فقاعة «تم اكتشاف سؤال برمجة» فورياً قبل بدء استخراج النص أو الحل.
      */
-    suspend fun detectAndReadQuestion(screenshot: Bitmap): QuestionDetectionResult {
+    suspend fun detectProgrammingQuestion(screenshot: Bitmap): QuickDetectionResult {
+        val startedAtNs = System.nanoTime()
+        val prompt = content {
+            image(screenshot)
+            text("هل يوجد سؤال برمجة واضح ومكتمل على الشاشة؟ وهل لوحة المفاتيح مفتوحة؟ أعد فقط hasProgrammingQuestion و isKeyboardOpen و questionId.")
+        }
+
+        val rawResponse = executeWithRetryAndFallback(
+            maxPrimaryAttempts = 2,
+            baseRetryDelayMs = 300L,
+            primaryTimeoutMs = QUICK_DETECT_PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = QUICK_DETECT_FALLBACK_TIMEOUT_MS,
+            primaryCall = {
+                val buf = StringBuilder()
+                primaryQuickDetectModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
+                }
+                buf.toString()
+            },
+            fallbackCall = {
+                val buf = StringBuilder()
+                fallbackQuickDetectModel.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
+                }
+                buf.toString()
+            }
+        ).trim()
+
+        val detectMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+        val parsed = parseQuickDetectionResponse(rawResponse).copy(quickDetectDurationMs = detectMs)
+        Log.d(
+            TAG,
+            "Stage1 QuickDetect: ms=$detectMs hasQ=${parsed.hasProgrammingQuestion} " +
+                "kbd=${parsed.isKeyboardOpen} id=${parsed.questionId}"
+        )
+        return parsed
+    }
+
+    /**
+     * المرحلة 2 (منفصلة): قراءة واستخراج نص السؤال البرمجي كاملاً بعد ظهور فقاعة الاكتشاف.
+     */
+    suspend fun readQuestionText(
+        screenshot: Bitmap,
+        knownQuestionId: String = ""
+    ): QuestionDetectionResult {
         val startedAtNs = System.nanoTime()
         val prompt = content {
             image(screenshot)
             text(
-                "افحص الشاشة فقط لاكتشاف وقراءة أي سؤال برمجة كامل ومقروء مع الكود والاختيارات. " +
+                "استخرج نص كل سؤال برمجة ظاهر كاملاً بالترتيب مع الكود والاختيارات بدقة. " +
                     "لا تقم بحل السؤال."
             )
         }
@@ -323,14 +420,33 @@ class GeminiTrainingAssistant {
             }
         ).trim()
 
-        val detectMs = (System.nanoTime() - startedAtNs) / 1_000_000L
-        val parsed = parseDetectionResponse(rawResponse).copy(detectDurationMs = detectMs)
+        val readMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+        val parsed = parseDetectionResponse(rawResponse)
+        val mergedId = knownQuestionId.ifBlank { parsed.questionId }
+        val result = parsed.copy(questionId = mergedId, detectDurationMs = readMs)
         Log.d(
             TAG,
-            "Stage1 Detect&Read: ms=${detectMs} hasQ=${parsed.hasProgrammingQuestion} " +
-                "readOk=${parsed.readSucceeded} count=${parsed.questions.size} id=${parsed.questionId}"
+            "Stage2 ReadText: ms=$readMs readOk=${result.readSucceeded} count=${result.questions.size} id=${result.questionId}"
         )
-        return parsed
+        return result
+    }
+
+    /**
+     * دالة مساعدة متوافقة تجمع الاكتشاف والقراءة بالترتيب عند الحاجة.
+     */
+    suspend fun detectAndReadQuestion(screenshot: Bitmap): QuestionDetectionResult {
+        val quick = detectProgrammingQuestion(screenshot)
+        if (!quick.hasProgrammingQuestion || quick.isKeyboardOpen) {
+            return QuestionDetectionResult(
+                hasProgrammingQuestion = quick.hasProgrammingQuestion,
+                readSucceeded = false,
+                isKeyboardOpen = quick.isKeyboardOpen,
+                questionId = quick.questionId,
+                questions = emptyList(),
+                detectDurationMs = quick.quickDetectDurationMs
+            )
+        }
+        return readQuestionText(screenshot, quick.questionId)
     }
 
     /**
@@ -429,10 +545,72 @@ class GeminiTrainingAssistant {
     }
 
     /**
-     * منسّق المراحل الثلاث القابل للاختبار:
-     * Detected (قبل الحل) -> Reading Succeeded -> Solving -> Answer Ready (أو Error دون اختلاق إجابة).
-     * يحترم isCurrent() بحيث يلغي السؤال الأحدث أي نتيجة متأخرة لسؤال أقدم.
+     * منسّق المراحل الثلاث الحقيقية (قابل للاختبار):
+     * 1) Quick Detect -> إظهار «تم اكتشاف سؤال برمجة» **قبل** قراءة النص.
+     * 2) Read Text -> إظهار «تمت قراءة السؤال بنجاح» فقط بعد نجاح استخراج النص، ثم «جارٍ تحليل السؤال وحله...».
+     * 3) Solve (text-only بدون صورة) -> إظهار الحل النهائي الكامل.
      */
+    internal suspend fun runThreeStagePipeline(
+        quickDetection: QuickDetectionResult,
+        readFn: suspend (QuickDetectionResult) -> QuestionDetectionResult,
+        solveFn: suspend (QuestionDetectionResult) -> ScreenScanResult,
+        onDetected: (questionId: String) -> Unit,
+        onReadingSucceeded: (questionId: String) -> Unit,
+        onSolving: (questionId: String) -> Unit,
+        onAnswerReady: (questionId: String, result: ScreenScanResult) -> Unit,
+        onError: (questionId: String, message: String) -> Unit,
+        isCurrent: () -> Boolean
+    ): ScreenScanResult? {
+        if (!isCurrent()) return null
+
+        if (quickDetection.isKeyboardOpen) {
+            return ScreenScanResult(
+                hasProgrammingQuestion = quickDetection.hasProgrammingQuestion,
+                isKeyboardOpen = true,
+                isCurrentQuestionAnswered = false,
+                userAnswerCheck = UserAnswerCheck.NONE,
+                detectedUserInput = "",
+                answers = emptyList(),
+                questionFingerprint = quickDetection.questionId,
+                analysisDurationMs = quickDetection.quickDetectDurationMs
+            )
+        }
+
+        if (!quickDetection.hasProgrammingQuestion) {
+            return null
+        }
+
+        val qId = quickDetection.questionId.ifBlank { "q_${System.currentTimeMillis()}" }
+
+        // المرحلة 1: تظهر فوراً قبل بدء قراءة النص وقبل الحل
+        onDetected(qId)
+
+        val detection = readFn(quickDetection.copy(questionId = qId))
+        if (!isCurrent()) return null
+
+        if (!detection.readSucceeded || detection.questions.isEmpty()) {
+            onError(qId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
+            return null
+        }
+
+        // المرحلة 2: تأكيد نجاح القراءة ثم عرض جارٍ التحليل والحل
+        onReadingSucceeded(qId)
+        if (!isCurrent()) return null
+        onSolving(qId)
+
+        val solved = solveFn(detection.copy(questionId = qId))
+        if (!isCurrent()) return null
+
+        if (solved.answers.isEmpty()) {
+            onError(qId, "تعذّر استخراج حل مؤكد لهذا السؤال")
+            return solved
+        }
+
+        // المرحلة 3: عرض الحل النهائي الكامل
+        onAnswerReady(qId, solved)
+        return solved
+    }
+
     internal suspend fun runTwoStagePipeline(
         detectFn: suspend () -> QuestionDetectionResult,
         solveFn: suspend (QuestionDetectionResult) -> ScreenScanResult,
@@ -445,52 +623,41 @@ class GeminiTrainingAssistant {
     ): ScreenScanResult? {
         val detection = detectFn()
         if (!isCurrent()) return null
+        val quick = QuickDetectionResult(
+            hasProgrammingQuestion = detection.hasProgrammingQuestion,
+            isKeyboardOpen = detection.isKeyboardOpen,
+            questionId = detection.questionId,
+            quickDetectDurationMs = detection.detectDurationMs
+        )
+        return runThreeStagePipeline(
+            quickDetection = quick,
+            readFn = { detection },
+            solveFn = solveFn,
+            onDetected = onDetected,
+            onReadingSucceeded = onReadingSucceeded,
+            onSolving = onSolving,
+            onAnswerReady = onAnswerReady,
+            onError = onError,
+            isCurrent = isCurrent
+        )
+    }
 
-        if (detection.isKeyboardOpen) {
-            return ScreenScanResult(
-                hasProgrammingQuestion = detection.hasProgrammingQuestion,
-                isKeyboardOpen = true,
-                isCurrentQuestionAnswered = false,
-                userAnswerCheck = UserAnswerCheck.NONE,
-                detectedUserInput = "",
-                answers = emptyList(),
-                questionFingerprint = detection.questionId,
-                analysisDurationMs = detection.detectDurationMs
-            )
+    internal fun parseQuickDetectionResponse(rawResponse: String): QuickDetectionResult {
+        val trimmed = rawResponse.trim()
+        if (trimmed.isBlank()) {
+            return QuickDetectionResult(false, false, "")
         }
-
-        if (!detection.hasProgrammingQuestion) {
-            return null
+        val json = try {
+            JSONObject(extractJsonObject(trimmed))
+        } catch (e: JSONException) {
+            Log.w(TAG, "Invalid quick detection JSON", e)
+            return QuickDetectionResult(false, false, "")
         }
-
-        val qId = detection.questionId.ifBlank {
-            detection.questions.joinToString("|") { "${it.number}:${it.questionText.take(24)}" }
-        }
-
-        // المرحلة 1: إظهار الفقاعة فوراً قبل بدء الحل
-        onDetected(qId)
-
-        if (!detection.readSucceeded || detection.questions.isEmpty()) {
-            onError(qId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
-            return null
-        }
-
-        // المرحلة 2: تأكيد قراءة السؤال ثم إظهار جارٍ الحل
-        onReadingSucceeded(qId)
-        if (!isCurrent()) return null
-        onSolving(qId)
-
-        val solved = solveFn(detection)
-        if (!isCurrent()) return null
-
-        if (solved.answers.isEmpty()) {
-            onError(qId, "تعذّر استخراج حل مؤكد لهذا السؤال")
-            return solved
-        }
-
-        // المرحلة 3: عرض الحل النهائي الكامل
-        onAnswerReady(qId, solved)
-        return solved
+        return QuickDetectionResult(
+            hasProgrammingQuestion = json.optBoolean("hasProgrammingQuestion", false),
+            isKeyboardOpen = json.optBoolean("isKeyboardOpen", false),
+            questionId = json.optString("questionId", "").trim()
+        )
     }
 
     internal fun parseDetectionResponse(rawResponse: String): QuestionDetectionResult {

@@ -3,6 +3,7 @@ package com.example
 import com.example.ai.ExtractedQuestion
 import com.example.ai.GeminiTrainingAssistant
 import com.example.ai.QuestionDetectionResult
+import com.example.ai.QuickDetectionResult
 import com.example.ai.ScreenScanResult
 import com.example.ai.UserAnswerCheck
 import com.example.service.BubbleDisplayMode
@@ -10,6 +11,10 @@ import com.example.service.BubbleStateBus
 import com.example.service.FloatingBubbleService
 import com.example.service.OrderedBubbleAnswer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -342,5 +347,173 @@ class AssistantRegressionTest {
         assertEquals(16_000L, FloatingBubbleService.computeExponentialBackoffMs(5))
         assertEquals(32_000L, FloatingBubbleService.computeExponentialBackoffMs(6))
         assertEquals(32_000L, FloatingBubbleService.computeExponentialBackoffMs(10))
+    }
+
+    // 10: مرحلة الاكتشاف تظهر فوراً قبل اكتمال قراءة نص السؤال
+    @Test
+    fun `three-stage pipeline shows QUESTION_DETECTED BEFORE question text reading completes`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+        var modeDuringRead: BubbleDisplayMode? = null
+        var modeDuringSolve: BubbleDisplayMode? = null
+        val order = mutableListOf<String>()
+
+        val quick = QuickDetectionResult(
+            hasProgrammingQuestion = true,
+            isKeyboardOpen = false,
+            questionId = "q_instant_1",
+            quickDetectDurationMs = 120L
+        )
+
+        val result = assistant.runThreeStagePipeline(
+            quickDetection = quick,
+            readFn = { q ->
+                modeDuringRead = BubbleStateBus.state.value.displayMode
+                order.add("reading_text:${q.questionId}")
+                QuestionDetectionResult(
+                    hasProgrammingQuestion = true,
+                    readSucceeded = true,
+                    isKeyboardOpen = false,
+                    questionId = q.questionId,
+                    questions = listOf(ExtractedQuestion(1, "console.log(2 * 4);"))
+                )
+            },
+            solveFn = { d ->
+                modeDuringSolve = BubbleStateBus.state.value.displayMode
+                order.add("solving_text_only:${d.questionId}")
+                ScreenScanResult(
+                    hasProgrammingQuestion = true,
+                    isKeyboardOpen = false,
+                    isCurrentQuestionAnswered = false,
+                    userAnswerCheck = UserAnswerCheck.NONE,
+                    detectedUserInput = "",
+                    answers = listOf(OrderedBubbleAnswer(1, "8")),
+                    questionFingerprint = d.questionId
+                )
+            },
+            onDetected = { id ->
+                order.add("detected:$id")
+                BubbleStateBus.showQuestionDetected(id)
+            },
+            onReadingSucceeded = { id ->
+                order.add("read_ok:$id")
+                BubbleStateBus.showQuestionReadingSucceeded(id)
+            },
+            onSolving = { id ->
+                order.add("solving_stage:$id")
+                BubbleStateBus.showSolving(id)
+            },
+            onAnswerReady = { id, solved ->
+                order.add("answer:$id")
+                BubbleStateBus.showOrderedAnswers(solved.answers, id)
+            },
+            onError = { id, msg ->
+                order.add("error:$id:$msg")
+                BubbleStateBus.showError(msg, id)
+            },
+            isCurrent = { true }
+        )
+
+        assertEquals(BubbleDisplayMode.QUESTION_DETECTED, modeDuringRead)
+        assertEquals(BubbleDisplayMode.SOLVING, modeDuringSolve)
+        assertEquals(
+            listOf(
+                "detected:q_instant_1",
+                "reading_text:q_instant_1",
+                "read_ok:q_instant_1",
+                "solving_stage:q_instant_1",
+                "solving_text_only:q_instant_1",
+                "answer:q_instant_1"
+            ),
+            order
+        )
+        assertEquals("8", result?.answers?.first()?.shortText)
+    }
+
+    // 11: جميع المراحل المتتابعة تصل بالترتيب عبر BubbleStateBus.events دون تخطي
+    @Test
+    fun `BubbleStateBus events deliver all four stages in order without skipping during rapid updates`() = runBlocking {
+        val collected = async(start = CoroutineStart.UNDISPATCHED) {
+            BubbleStateBus.events.take(4).toList()
+        }
+
+        BubbleStateBus.showQuestionDetected("q_stream_1")
+        BubbleStateBus.showQuestionReadingSucceeded("q_stream_1")
+        BubbleStateBus.showSolving("q_stream_1")
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "42")), "q_stream_1")
+
+        val states = collected.await()
+        assertEquals(
+            listOf(
+                BubbleDisplayMode.QUESTION_DETECTED,
+                BubbleDisplayMode.QUESTION_READING,
+                BubbleDisplayMode.SOLVING,
+                BubbleDisplayMode.ANSWER_READY
+            ),
+            states.map { it.displayMode }
+        )
+        assertEquals("تم اكتشاف سؤال برمجة", states[0].shortAnswerText)
+        assertEquals("تمت قراءة السؤال بنجاح", states[1].shortAnswerText)
+        assertEquals("جارٍ تحليل السؤال وحله...", states[2].shortAnswerText)
+        assertEquals("الحل: س1 42", states[3].shortAnswerText)
+    }
+
+    // 12: إطار غير مهم بدون سؤال برمجة لا يلغي سؤالاً نشطاً صالحاً
+    @Test
+    fun `non-question frame does not cancel active valid question`() = runBlocking {
+        val assistant = GeminiTrainingAssistant()
+        BubbleStateBus.showOrderedAnswers(listOf(OrderedBubbleAnswer(1, "ACTIVE_VALID")), "q_active")
+
+        var readCalled = false
+        var solveCalled = false
+        val result = assistant.runThreeStagePipeline(
+            quickDetection = QuickDetectionResult(
+                hasProgrammingQuestion = false,
+                isKeyboardOpen = false,
+                questionId = "",
+                quickDetectDurationMs = 50L
+            ),
+            readFn = {
+                readCalled = true
+                error("read should not run for non-question frame")
+            },
+            solveFn = {
+                solveCalled = true
+                error("solve should not run for non-question frame")
+            },
+            onDetected = { BubbleStateBus.showQuestionDetected(it) },
+            onReadingSucceeded = { BubbleStateBus.showQuestionReadingSucceeded(it) },
+            onSolving = { BubbleStateBus.showSolving(it) },
+            onAnswerReady = { id, r -> BubbleStateBus.showOrderedAnswers(r.answers, id) },
+            onError = { id, msg -> BubbleStateBus.showError(msg, id) },
+            isCurrent = { true }
+        )
+
+        assertEquals(null, result)
+        assertFalse(readCalled)
+        assertFalse(solveCalled)
+        assertEquals("q_active", BubbleStateBus.state.value.activeQuestionId)
+        assertEquals("الحل: س1 ACTIVE_VALID", BubbleStateBus.state.value.shortAnswerText)
+
+        assertFalse(
+            FloatingBubbleService.shouldCancelActiveQuestion(
+                hasProgrammingQuestion = false,
+                newQuestionId = "",
+                activeQuestionId = "q_active"
+            )
+        )
+        assertFalse(
+            FloatingBubbleService.shouldCancelActiveQuestion(
+                hasProgrammingQuestion = true,
+                newQuestionId = "q_active",
+                activeQuestionId = "q_active"
+            )
+        )
+        assertTrue(
+            FloatingBubbleService.shouldCancelActiveQuestion(
+                hasProgrammingQuestion = true,
+                newQuestionId = "q_different",
+                activeQuestionId = "q_active"
+            )
+        )
     }
 }

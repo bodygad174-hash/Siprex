@@ -1,8 +1,12 @@
 package com.example.service
 
 import android.content.Context
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -87,6 +91,17 @@ data class BubbleState(
 object BubbleStateBus {
     private val _state = MutableStateFlow(BubbleState())
     val state: StateFlow<BubbleState> = _state.asStateFlow()
+
+    // تدفق أحداث غير مضغوط (non-conflating) لضمان عدم تخطي أي مرحلة متتابعة عند تحديث الواجهة
+    private val _events = MutableSharedFlow<BubbleState>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val events: SharedFlow<BubbleState> = _events.asSharedFlow()
+
+    private fun emitStage(newState: BubbleState) {
+        _events.tryEmit(newState)
+    }
 
     @Volatile
     private var appContext: Context? = null
@@ -178,9 +193,10 @@ object BubbleStateBus {
     }
 
     /**
-     * المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل بدء أو انتهاء الحل.
+     * المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل اكتمال القراءة أو الحل.
      */
     fun showQuestionDetected(questionId: String) {
+        var emitted: BubbleState? = null
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId == questionId &&
@@ -201,14 +217,16 @@ object BubbleStateBus {
                 connectionStatus = BubbleConnectionStatus.SYNCING,
                 lastStatusMessage = "تم اكتشاف سؤال برمجة",
                 updateTick = current.updateTick + 1
-            )
+            ).also { emitted = it }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
-     * المرحلة 2: تأكيد حقيقي بنجاح قراءة نص السؤال واستخراجه قبل الحل.
+     * المرحلة 2: تأكيد حقيقي بنجاح استخراج نص السؤال قبل الحل.
      */
     fun showQuestionReadingSucceeded(questionId: String) {
+        var emitted: BubbleState? = null
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId.isNotBlank() &&
@@ -225,14 +243,16 @@ object BubbleStateBus {
                 connectionStatus = BubbleConnectionStatus.SYNCING,
                 lastStatusMessage = "تمت قراءة السؤال بنجاح",
                 updateTick = current.updateTick + 1
-            )
+            ).also { emitted = it }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
-     * المرحلة 2b: إظهار حالة التحليل والحل بعد نجاح قراءة السؤال.
+     * المرحلة 2b: إظهار حالة التحليل والحل مباشرة بعد تأكيد قراءة السؤال.
      */
     fun showSolving(questionId: String) {
+        var emitted: BubbleState? = null
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId.isNotBlank() &&
@@ -244,13 +264,14 @@ object BubbleStateBus {
                 displayMode = BubbleDisplayMode.SOLVING,
                 isQuestionVisible = true,
                 activeQuestionId = questionId.ifBlank { current.activeQuestionId },
-                stageMessage = "تمت قراءة السؤال — جارٍ الحل...",
-                shortAnswerText = "تمت قراءة السؤال — جارٍ الحل...",
+                stageMessage = "جارٍ تحليل السؤال وحله...",
+                shortAnswerText = "جارٍ تحليل السؤال وحله...",
                 connectionStatus = BubbleConnectionStatus.SYNCING,
                 lastStatusMessage = "جارٍ تحليل السؤال وحله...",
                 updateTick = current.updateTick + 1
-            )
+            ).also { emitted = it }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
@@ -313,6 +334,7 @@ object BubbleStateBus {
 
         val displayWithLabel = "الحل: $formattedBody"
 
+        var emitted: BubbleState? = null
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId.isNotBlank() &&
@@ -335,14 +357,16 @@ object BubbleStateBus {
                 connectionStatus = BubbleConnectionStatus.READY,
                 lastStatusMessage = "جاهز (${sortedAnswers.size} سؤال)",
                 updateTick = current.updateTick + 1
-            )
+            ).also { emitted = it }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
      * حالة خطأ واضحة ومحددة دون اختلاق إجابة فارغة أو وهمية.
      */
     fun showError(message: String, questionId: String = "") {
+        var emitted: BubbleState? = null
         _state.update { current ->
             if (questionId.isNotBlank() &&
                 current.activeQuestionId.isNotBlank() &&
@@ -363,8 +387,9 @@ object BubbleStateBus {
                 connectionStatus = BubbleConnectionStatus.IDLE,
                 lastStatusMessage = message,
                 updateTick = current.updateTick + 1
-            )
+            ).also { emitted = it }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
@@ -413,6 +438,7 @@ object BubbleStateBus {
      */
     fun showWrongAnswerAlert(expectedDisplay: String, copyPayload: String, isManualInput: Boolean) {
         val compact = sanitizeAnswerValue(expectedDisplay, preserveNewlines = isManualInput)
+        var emitted: BubbleState? = null
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.WRONG_ALERT,
@@ -424,8 +450,9 @@ object BubbleStateBus {
                 copyPayload = copyPayload,
                 connectionStatus = BubbleConnectionStatus.READY,
                 updateTick = it.updateTick + 1
-            )
+            ).also { updated -> emitted = updated }
         }
+        emitted?.let(::emitStage)
     }
 
     /**
@@ -439,6 +466,7 @@ object BubbleStateBus {
      * إخفاء الفقاعة تماماً (GONE) عند الإغلاق أو عدم وجود سؤال نشط.
      */
     fun hideForNoQuestion() {
+        var emitted: BubbleState? = null
         _state.update {
             it.copy(
                 displayMode = BubbleDisplayMode.HIDDEN,
@@ -452,7 +480,8 @@ object BubbleStateBus {
                 isManualInputMode = false,
                 copyPayload = "",
                 connectionStatus = BubbleConnectionStatus.IDLE
-            )
+            ).also { updated -> emitted = updated }
         }
+        emitted?.let(::emitStage)
     }
 }

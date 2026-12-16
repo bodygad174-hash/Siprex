@@ -59,7 +59,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -390,148 +390,211 @@ class FloatingBubbleService : Service() {
                     }
 
                     var nextDelayMs = SCAN_INTERVAL_IDLE_MS
-                    val generation = ++pipelineGeneration
-                    activePipelineJob?.cancel()
-                    val pipelineJob = serviceScope.launch {
-                        val captureAgeMs = (System.currentTimeMillis() - lastFrameCapturedAtMs).coerceAtLeast(0L)
-                        var detectMs = 0L
-                        var solveMs = 0L
-                        val stageStartMs = System.currentTimeMillis()
-                        try {
-                            val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty()
-                            val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
+                    val stageStartMs = System.currentTimeMillis()
+                    val captureAgeMs = (stageStartMs - lastFrameCapturedAtMs).coerceAtLeast(0L)
+                    var recycleInFinally = true
+                    try {
+                        // المرحلة 1: اكتشاف سريع لوجود سؤال برمجة قبل إلغاء أي مهمة سابقة
+                        val quickDetect = geminiSolver.detectProgrammingQuestion(bitmapCopy)
+                        val activeId = BubbleStateBus.state.value.activeQuestionId
+                        val currentMode = BubbleStateBus.state.value.displayMode
 
-                            val solved = geminiSolver.runTwoStagePipeline(
-                                detectFn = {
-                                    // إعادة استخدام قراءة السؤال لنفس الإطار بدلاً من إعادة إرسال الصورة
-                                    val cached = cachedDetection
-                                    if (cached != null && cachedDetectionHash == currentHash && cached.readSucceeded) {
-                                        cached.copy(detectDurationMs = 0L)
-                                    } else {
-                                        val fresh = geminiSolver.detectAndReadQuestion(bitmapCopy)
-                                        if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
-                                            cachedDetectionHash = currentHash
-                                            cachedDetection = fresh
-                                        }
-                                        fresh
-                                    }
-                                },
-                                solveFn = { detection ->
-                                    geminiSolver.solveExtractedQuestions(
-                                        detection = detection,
-                                        activeQuestionHint = activeHint
-                                    )
-                                },
-                                onDetected = { qId ->
-                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
-                                        // المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل بدء الحل
-                                        BubbleStateBus.showQuestionDetected(qId)
-                                    }
-                                },
-                                onReadingSucceeded = { qId ->
-                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
-                                        // المرحلة 2: تأكيد حقيقي بنجاح قراءة نص السؤال
-                                        BubbleStateBus.showQuestionReadingSucceeded(qId)
-                                    }
-                                },
-                                onSolving = { qId ->
-                                    if (generation == pipelineGeneration && qId != dismissedFingerprint) {
-                                        // المرحلة 2b: جارٍ تحليل السؤال وحله
-                                        BubbleStateBus.showSolving(qId)
-                                    }
-                                },
-                                onAnswerReady = { qId, result ->
-                                    if (generation != pipelineGeneration) return@runTwoStagePipeline
-                                    solveMs = result.analysisDurationMs
-                                    val displayStartMs = System.currentTimeMillis()
-                                    if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
-                                        BubbleStateBus.hideForNoQuestion()
-                                    } else if (isLockedOnQuestion && qId == lockedQuestionFingerprint && result.userAnswerCheck == UserAnswerCheck.WRONG) {
-                                        val attemptKey = result.detectedUserInput.ifBlank { "wrong_attempt" }
-                                        if (attemptKey != lockedWrongAttemptKey) {
-                                            lockedWrongAttemptKey = attemptKey
-                                            BubbleStateBus.showWrongAnswerAlert(
-                                                expectedDisplay = lockedExpectedDisplay,
-                                                copyPayload = lockedCopyPayload,
-                                                isManualInput = lockedIsManualInput
-                                            )
-                                        }
-                                    } else {
-                                        lockAndShowAnswer(qId, result.answers)
-                                    }
-                                    val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
-                                    detectMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
-                                    val totalMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
-                                    val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms"
-                                    BubbleStateBus.setStageTimings(timingText)
-                                    Log.d(TAG, "Pipeline timings: $timingText")
-                                },
-                                onError = { qId, message ->
-                                    if (generation == pipelineGeneration) {
-                                        BubbleStateBus.showError(message, qId)
-                                    }
-                                },
-                                isCurrent = { generation == pipelineGeneration && isActive }
-                            )
-
-                            if (generation != pipelineGeneration) {
-                                return@launch
-                            }
-
-                            consecutiveErrors = 0
+                        if (quickDetect.isKeyboardOpen) {
+                            keyboardPaused = true
+                            BubbleStateBus.hideForNoQuestion()
+                            BubbleStateBus.setDiagnosticStatus("متوقف مؤقتاً أثناء الكتابة")
                             lastAnalyzedFrameHash = currentHash
+                            nextDelayMs = SCAN_INTERVAL_KEYBOARD_MS
+                            delay(nextDelayMs)
+                            continue
+                        }
+                        keyboardPaused = false
 
-                            if (solved == null) {
-                                // لا يوجد سؤال برمجة في هذه الشاشة
-                                if (BubbleStateBus.state.value.displayMode != BubbleDisplayMode.ERROR) {
-                                    clearQuestionLock()
-                                    BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
+                        if (!quickDetect.hasProgrammingQuestion) {
+                            // إطار غير مهم أو لا يحتوي على سؤال برمجة: لا نُلغي سؤالاً نشطاً صالحاً
+                            lastAnalyzedFrameHash = currentHash
+                            val hasActiveValidQuestion = activeId.isNotEmpty() && (
+                                currentMode == BubbleDisplayMode.QUESTION_DETECTED ||
+                                    currentMode == BubbleDisplayMode.QUESTION_READING ||
+                                    currentMode == BubbleDisplayMode.SOLVING ||
+                                    currentMode == BubbleDisplayMode.ANSWER_READY ||
+                                    lockedQuestionFingerprint.isNotEmpty()
+                                )
+                            if (!hasActiveValidQuestion && currentMode != BubbleDisplayMode.ERROR) {
+                                BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
+                            }
+                            delay(SCAN_INTERVAL_IDLE_MS)
+                            continue
+                        }
+
+                        val detectedId = quickDetect.questionId.ifBlank { "q_$currentHash" }
+                        val isSameActiveQuestion = detectedId == lockedQuestionFingerprint ||
+                            (detectedId == activeId && (
+                                currentMode == BubbleDisplayMode.QUESTION_DETECTED ||
+                                    currentMode == BubbleDisplayMode.QUESTION_READING ||
+                                    currentMode == BubbleDisplayMode.SOLVING ||
+                                    currentMode == BubbleDisplayMode.ANSWER_READY
+                                ))
+                        if (isSameActiveQuestion && !shouldCancelActiveQuestion(
+                                hasProgrammingQuestion = true,
+                                newQuestionId = detectedId,
+                                activeQuestionId = activeId
+                            )
+                        ) {
+                            lastAnalyzedFrameHash = currentHash
+                            delay(SCAN_INTERVAL_SHOWN_MS)
+                            continue
+                        }
+
+                        // تم التأكد من ظهور سؤال برمجة مختلف -> إلغاء المهمة السابقة فقط الآن
+                        val generation = ++pipelineGeneration
+                        activePipelineJob?.cancel()
+                        val isLockedOnQuestion = lockedQuestionFingerprint.isNotEmpty() &&
+                            lockedQuestionFingerprint == detectedId
+                        val activeHint = if (isLockedOnQuestion) lockedExpectedDisplay else null
+
+                        recycleInFinally = false
+                        val pipelineJob = serviceScope.launch {
+                            var detectMs = quickDetect.quickDetectDurationMs
+                            var solveMs = 0L
+                            try {
+                                val solved = geminiSolver.runThreeStagePipeline(
+                                    quickDetection = quickDetect.copy(questionId = detectedId),
+                                    readFn = { quick ->
+                                        // إعادة استخدام قراءة السؤال لنفس الإطار بدلاً من إعادة إرسال الصورة
+                                        val cached = cachedDetection
+                                        if (cached != null && cachedDetectionHash == currentHash && cached.readSucceeded) {
+                                            cached.copy(questionId = quick.questionId, detectDurationMs = 0L)
+                                        } else {
+                                            val fresh = geminiSolver.readQuestionText(
+                                                screenshot = bitmapCopy,
+                                                knownQuestionId = quick.questionId
+                                            )
+                                            if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
+                                                cachedDetectionHash = currentHash
+                                                cachedDetection = fresh
+                                            }
+                                            fresh
+                                        }
+                                    },
+                                    solveFn = { detection ->
+                                        // المرحلة 3: نص فقط بدون إعادة إرسال الصورة إلى Gemini
+                                        geminiSolver.solveExtractedQuestions(
+                                            detection = detection,
+                                            activeQuestionHint = activeHint
+                                        )
+                                    },
+                                    onDetected = { qId ->
+                                        if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                            // المرحلة 1: إظهار الفقاعة فوراً عند اكتشاف سؤال برمجة قبل قراءة النص
+                                            BubbleStateBus.showQuestionDetected(qId)
+                                        }
+                                    },
+                                    onReadingSucceeded = { qId ->
+                                        if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                            // المرحلة 2: تأكيد حقيقي بعد نجاح استخراج نص السؤال فقط
+                                            BubbleStateBus.showQuestionReadingSucceeded(qId)
+                                        }
+                                    },
+                                    onSolving = { qId ->
+                                        if (generation == pipelineGeneration && qId != dismissedFingerprint) {
+                                            // المرحلة 2b: جارٍ تحليل السؤال وحله...
+                                            BubbleStateBus.showSolving(qId)
+                                        }
+                                    },
+                                    onAnswerReady = { qId, result ->
+                                        if (generation != pipelineGeneration) return@runThreeStagePipeline
+                                        solveMs = result.analysisDurationMs
+                                        val displayStartMs = System.currentTimeMillis()
+                                        if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
+                                            BubbleStateBus.hideForNoQuestion()
+                                        } else if (isLockedOnQuestion && qId == lockedQuestionFingerprint && result.userAnswerCheck == UserAnswerCheck.WRONG) {
+                                            val attemptKey = result.detectedUserInput.ifBlank { "wrong_attempt" }
+                                            if (attemptKey != lockedWrongAttemptKey) {
+                                                lockedWrongAttemptKey = attemptKey
+                                                BubbleStateBus.showWrongAnswerAlert(
+                                                    expectedDisplay = lockedExpectedDisplay,
+                                                    copyPayload = lockedCopyPayload,
+                                                    isManualInput = lockedIsManualInput
+                                                )
+                                            }
+                                        } else {
+                                            lockAndShowAnswer(qId, result.answers)
+                                        }
+                                        val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
+                                        val readMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
+                                        val totalMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
+                                        val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms read=${readMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms"
+                                        BubbleStateBus.setStageTimings(timingText)
+                                        Log.d(TAG, "Pipeline timings: $timingText")
+                                    },
+                                    onError = { qId, message ->
+                                        if (generation == pipelineGeneration) {
+                                            BubbleStateBus.showError(message, qId)
+                                        }
+                                    },
+                                    isCurrent = { generation == pipelineGeneration && isActive }
+                                )
+
+                                if (generation != pipelineGeneration) {
+                                    return@launch
                                 }
-                                return@launch
-                            }
 
-                            if (solved.isKeyboardOpen) {
-                                keyboardPaused = true
-                                BubbleStateBus.hideForNoQuestion()
-                                BubbleStateBus.setDiagnosticStatus("متوقف مؤقتاً أثناء الكتابة")
-                                nextDelayMs = SCAN_INTERVAL_KEYBOARD_MS
-                                return@launch
-                            }
-                            keyboardPaused = false
-                            nextDelayMs = SCAN_INTERVAL_SHOWN_MS
-                        } catch (e: TimeoutCancellationException) {
-                            if (generation != pipelineGeneration) return@launch
-                            Log.w(TAG, "Two-stage pipeline timed out — exponentially backing off", e)
-                            consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
-                            lastAnalyzedFrameHash = 0L
-                            pendingFrameHash = 0L
-                            BubbleStateBus.showError("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
-                            nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (generation != pipelineGeneration) return@launch
-                            val isTransient = geminiSolver.isTransientAiFailure(e) ||
-                                e is java.io.IOException
-                            if (isTransient) {
-                                Log.w(TAG, "Two-stage pipeline transient error — backing off", e)
+                                consecutiveErrors = 0
+                                lastAnalyzedFrameHash = currentHash
+                                nextDelayMs = if (solved == null) SCAN_INTERVAL_IDLE_MS else SCAN_INTERVAL_SHOWN_MS
+                            } catch (e: TimeoutCancellationException) {
+                                if (generation != pipelineGeneration) return@launch
+                                Log.w(TAG, "Three-stage pipeline timed out — exponentially backing off", e)
                                 consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
                                 lastAnalyzedFrameHash = 0L
                                 pendingFrameHash = 0L
-                                BubbleStateBus.showError("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                BubbleStateBus.showError("انتهت مهلة تحليل السؤال — جارٍ إعادة المحاولة")
                                 nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
-                            } else {
-                                Log.e(TAG, "Two-stage pipeline non-transient error — pausing retries for this frame", e)
-                                lastAnalyzedFrameHash = currentHash
-                                BubbleStateBus.showError("تعذّر التحقق من الاتصال أو الصلاحية")
-                                nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (generation != pipelineGeneration) return@launch
+                                val isTransient = geminiSolver.isTransientAiFailure(e) ||
+                                    e is java.io.IOException
+                                if (isTransient) {
+                                    Log.w(TAG, "Three-stage pipeline transient error — backing off", e)
+                                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                                    lastAnalyzedFrameHash = 0L
+                                    pendingFrameHash = 0L
+                                    BubbleStateBus.showError("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                    nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                                } else {
+                                    Log.e(TAG, "Three-stage pipeline non-transient error — pausing retries for this frame", e)
+                                    lastAnalyzedFrameHash = currentHash
+                                    BubbleStateBus.showError("تعذّر التحقق من الاتصال أو الصلاحية")
+                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                                }
+                            } finally {
+                                bitmapCopy.recycle()
                             }
-                        } finally {
+                        }
+                        activePipelineJob = pipelineJob
+                        pipelineJob.join()
+                    } catch (e: TimeoutCancellationException) {
+                        Log.w(TAG, "Quick detection timed out — backing off", e)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                        lastAnalyzedFrameHash = 0L
+                        pendingFrameHash = 0L
+                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Quick detection failed — will retry", e)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                        lastAnalyzedFrameHash = 0L
+                        pendingFrameHash = 0L
+                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                    } finally {
+                        if (recycleInFinally) {
                             bitmapCopy.recycle()
                         }
                     }
-                    activePipelineJob = pipelineJob
-                    pipelineJob.join()
                     delay(nextDelayMs)
                 }
             }
@@ -800,8 +863,13 @@ class FloatingBubbleService : Service() {
 
     private fun observeBubbleState() {
         serviceScope.launch {
-            BubbleStateBus.state.collectLatest { state ->
+            BubbleStateBus.events.collect { state ->
                 applyBubbleStyle(state)
+                if (state.displayMode == BubbleDisplayMode.QUESTION_DETECTED ||
+                    state.displayMode == BubbleDisplayMode.QUESTION_READING
+                ) {
+                    delay(STAGE_MIN_VISIBLE_MS)
+                }
             }
         }
     }
@@ -1060,6 +1128,7 @@ class FloatingBubbleService : Service() {
         private const val NOTIFICATION_ID = 2048
         private const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
         private const val CAPTURE_FLASH_MS = 250L
+        private const val STAGE_MIN_VISIBLE_MS = 320L
         private const val STABILITY_DEBOUNCE_MS = 220L
         private const val STABILITY_CHECK_STEP_MS = 90L
         private const val SCAN_INTERVAL_IDLE_MS = 220L
@@ -1068,6 +1137,17 @@ class FloatingBubbleService : Service() {
         private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
         private const val FRAME_CAPTURE_THROTTLE_MS = 220L
         private const val MAX_CAPTURE_WIDTH = 960
+
+        internal fun shouldCancelActiveQuestion(
+            hasProgrammingQuestion: Boolean,
+            newQuestionId: String,
+            activeQuestionId: String
+        ): Boolean {
+            if (!hasProgrammingQuestion) return false
+            if (newQuestionId.isBlank()) return false
+            if (activeQuestionId.isBlank()) return false
+            return newQuestionId != activeQuestionId
+        }
 
         internal fun computeExponentialBackoffMs(
             attempt: Int,
