@@ -1271,4 +1271,61 @@ class AssistantRegressionTest {
         assertEquals(1, fallbackCalls)
         assertTrue(delays.isEmpty())
     }
+
+    // 34: quickDetect يمنح ميزانية كافية لرموز التفكير + JSON ووقت انتظار مناسب للأجهزة الحقيقية
+    @Test
+    fun `quickDetect routing provides adequate token budget and real-device timeouts`() {
+        val router = ModelRouter()
+        val decision = router.selectForQuickDetection()
+        assertTrue(decision.primary.maxOutputTokens >= 1024)
+        assertTrue(decision.fallback.maxOutputTokens >= 1024)
+        assertTrue(decision.primary.timeoutMs >= 10_000L)
+        assertTrue(decision.fallback.timeoutMs >= 12_000L)
+    }
+
+    // 35: تراجع الأخطاء في المرحلة 1 مسقوف عند 8 ثوانٍ لمنع صمت طويل يمتد لـ 32 ثانية
+    @Test
+    fun `computeQuickDetectBackoffMs caps backoff at 8 seconds`() {
+        assertEquals(1_000L, FloatingBubbleService.computeQuickDetectBackoffMs(1))
+        assertEquals(2_000L, FloatingBubbleService.computeQuickDetectBackoffMs(2))
+        assertEquals(4_000L, FloatingBubbleService.computeQuickDetectBackoffMs(3))
+        assertEquals(8_000L, FloatingBubbleService.computeQuickDetectBackoffMs(4))
+        assertEquals(8_000L, FloatingBubbleService.computeQuickDetectBackoffMs(10))
+    }
+
+    // 36: تصغير نسخة المرحلة 1 يقلل العرض مع الحفاظ على نسبة الأبعاد وعدم تعديل الصور الصغيرة
+    @Test
+    fun `createScaledCopy downscales wide bitmaps and leaves smaller bitmaps unchanged`() {
+        val wide = android.graphics.Bitmap.createBitmap(1080, 2160, android.graphics.Bitmap.Config.ARGB_8888)
+        val scaled = FloatingBubbleService.createScaledCopy(wide, 540)
+        assertEquals(540, scaled.width)
+        assertEquals(1080, scaled.height)
+        assertTrue(scaled !== wide)
+
+        val small = android.graphics.Bitmap.createBitmap(400, 800, android.graphics.Bitmap.Config.ARGB_8888)
+        val unchanged = FloatingBubbleService.createScaledCopy(small, 540)
+        assertTrue(unchanged === small)
+
+        scaled.recycle()
+        wide.recycle()
+        small.recycle()
+    }
+
+    // 37: CancellationException لا يُعامل كخطأ AI أبداً بل يُعاد رميه
+    @Test(expected = CancellationException::class)
+    fun `classifyAiFailure rethrows CancellationException instead of treating it as AI failure`() {
+        val assistant = GeminiTrainingAssistant()
+        assistant.classifyAiFailure(CancellationException("job cancelled"))
+    }
+
+    // 38: فحص cause المغلّف لاستثناءات الشبكة والمهلة المؤقتة
+    @Test
+    fun `classifyAiFailure inspects wrapped IOException cause for transient retry`() {
+        val assistant = GeminiTrainingAssistant()
+        val wrapped = RuntimeException("wrapper error", java.io.IOException("connection dropped"))
+        assertEquals(
+            com.example.ai.AiFailureAction.RETRY_THEN_FALLBACK,
+            assistant.classifyAiFailure(wrapped)
+        )
+    }
 }

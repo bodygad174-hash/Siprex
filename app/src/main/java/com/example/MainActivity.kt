@@ -451,6 +451,24 @@ private fun TofasAssistantApp() {
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.testTag("frames_captured_text")
                                 )
+                                if (bubbleState.lastStatusMessage.isNotBlank()) {
+                                    Text(
+                                        text = "حالة الفحص: ${bubbleState.lastStatusMessage}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.testTag("pipeline_diagnostic_text")
+                                    )
+                                }
+                                if (bubbleState.lastStageTimingsMs.isNotBlank()) {
+                                    Text(
+                                        text = bubbleState.lastStageTimingsMs,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.testTag("pipeline_timings_text")
+                                    )
+                                }
                             }
                         }
 

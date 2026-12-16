@@ -24,8 +24,8 @@ import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "GeminiVisionSolver"
-private const val QUICK_DETECT_PRIMARY_TIMEOUT_MS = 5_000L
-private const val QUICK_DETECT_FALLBACK_TIMEOUT_MS = 7_500L
+private const val QUICK_DETECT_PRIMARY_TIMEOUT_MS = 10_000L
+private const val QUICK_DETECT_FALLBACK_TIMEOUT_MS = 12_000L
 private const val DETECT_PRIMARY_TIMEOUT_MS = 9_500L
 private const val DETECT_FALLBACK_TIMEOUT_MS = 11_000L
 private const val SOLVE_PRIMARY_TIMEOUT_MS = 12_000L
@@ -348,7 +348,14 @@ class GeminiTrainingAssistant(
     private val advancedSolveModel by lazy { createSolveModel(advancedSolveDecision.primary) }
 
     internal fun classifyAiFailure(e: Exception): AiFailureAction {
+        if (e is CancellationException) {
+            throw e
+        }
         if (e is RequestTimeoutException || e is QuotaExceededException || e is java.io.IOException) {
+            return AiFailureAction.RETRY_THEN_FALLBACK
+        }
+        val cause = e.cause
+        if (cause is RequestTimeoutException || cause is QuotaExceededException || cause is java.io.IOException) {
             return AiFailureAction.RETRY_THEN_FALLBACK
         }
         val message = e.message.orEmpty().lowercase()
@@ -368,6 +375,7 @@ class GeminiTrainingAssistant(
             }
         }
         if (e is ServerException ||
+            cause is ServerException ||
             TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
             TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         ) {
@@ -480,7 +488,11 @@ class GeminiTrainingAssistant(
         val startedAtNs = System.nanoTime()
         val prompt = content {
             image(screenshot)
-            text("هل يوجد سؤال برمجة واضح ومكتمل على الشاشة؟ وهل لوحة المفاتيح مفتوحة؟ أعد فقط hasProgrammingQuestion و isKeyboardOpen و questionId.")
+            text(
+                "هل يوجد سؤال برمجة أو تدريب تعليمي واضح ومكتمل على الشاشة (وليس محادثة أو كوداً معزولاً)؟ " +
+                    "وهل لوحة المفاتيح مفتوحة؟ أعد جميع الحقول المطلوبة: " +
+                    "hasProgrammingQuestion و hasQuestionPrompt و hasAnswerAreaOrChoices و isChatOrMessagingOrFeed و isKeyboardOpen و questionId."
+            )
         }
 
         val rawResponse = executeWithRetryAndFallback(
@@ -509,7 +521,8 @@ class GeminiTrainingAssistant(
         Log.d(
             TAG,
             "Stage1 QuickDetect: ms=$detectMs hasQ=${parsed.hasProgrammingQuestion} " +
-                "kbd=${parsed.isKeyboardOpen} id=${parsed.questionId}"
+                "hasPrompt=${parsed.hasQuestionPrompt} hasChoices=${parsed.hasAnswerAreaOrChoices} " +
+                "isChat=${parsed.isChatOrMessagingOrFeed} kbd=${parsed.isKeyboardOpen} id=${parsed.questionId}"
         )
         return parsed
     }
@@ -889,7 +902,7 @@ class GeminiTrainingAssistant(
         val json = try {
             JSONObject(extractJsonObject(trimmed))
         } catch (e: JSONException) {
-            Log.w(TAG, "Invalid quick detection JSON", e)
+            Log.w(TAG, "Invalid quick detection JSON (len=${trimmed.length}): ${trimmed.take(180)}", e)
             return QuickDetectionResult(false, false, "")
         }
         val rawHasQ = json.optBoolean("hasProgrammingQuestion", false)

@@ -72,8 +72,8 @@ data class ModelRouterConfig(
     val advancedReasoningModelId: String = MODEL_HYDROGEN,
     val enableBlazeReasoningModel: Boolean = false,
     val blazeReasoningModelId: String = MODEL_ARGON,
-    val quickDetectTimeoutMs: Long = 5_000L,
-    val quickDetectFallbackTimeoutMs: Long = 7_500L,
+    val quickDetectTimeoutMs: Long = 10_000L,
+    val quickDetectFallbackTimeoutMs: Long = 12_000L,
     val extractTimeoutMs: Long = 9_500L,
     val extractFallbackTimeoutMs: Long = 11_000L,
     val solvePrimaryTimeoutMs: Long = 12_000L,
@@ -133,13 +133,13 @@ class ModelRouter(
                 modelId = config.lightweightModelId,
                 thinkingLevel = safeThinkingLevel(config.lightweightModelId, ThinkingLevel.MINIMAL),
                 timeoutMs = config.quickDetectTimeoutMs,
-                maxOutputTokens = 256
+                maxOutputTokens = 1024
             ),
             fallback = ModelSpec(
                 modelId = config.primaryModelId,
                 thinkingLevel = safeThinkingLevel(config.primaryModelId, ThinkingLevel.LOW),
                 timeoutMs = config.quickDetectFallbackTimeoutMs,
-                maxOutputTokens = 256
+                maxOutputTokens = 1024
             ),
             reason = "fast_question_presence_check",
             shouldVerify = false

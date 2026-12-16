@@ -480,15 +480,25 @@ class FloatingBubbleService : Service() {
                     buffer.rewind()
                     val pixelStride = plane.pixelStride
                     val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * image.width
+                    if (pixelStride <= 0 || image.width <= 0 || image.height <= 0) {
+                        return@setOnImageAvailableListener
+                    }
+                    val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
                     val rawBitmap = Bitmap.createBitmap(
                         image.width + rowPadding / pixelStride,
                         image.height,
                         Bitmap.Config.ARGB_8888
                     )
-                    rawBitmap.copyPixelsFromBuffer(buffer)
-                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
-                    if (cropped != rawBitmap) {
+                    val cropped = try {
+                        rawBitmap.copyPixelsFromBuffer(buffer)
+                        Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+                    } catch (e: Exception) {
+                        if (!rawBitmap.isRecycled) {
+                            rawBitmap.recycle()
+                        }
+                        throw e
+                    }
+                    if (cropped != rawBitmap && !rawBitmap.isRecycled) {
                         rawBitmap.recycle()
                     }
                     synchronized(frameLock) {
@@ -623,8 +633,15 @@ class FloatingBubbleService : Service() {
                     val captureAgeMs = (stageStartMs - lastFrameCapturedAtMs).coerceAtLeast(0L)
                     var recycleInFinally = true
                     try {
-                        // المرحلة 1: اكتشاف سريع لوجود سؤال برمجة قبل إلغاء أي مهمة سابقة
-                        val quickDetect = geminiSolver.detectProgrammingQuestion(bitmapCopy)
+                        // المرحلة 1: اكتشاف سريع باستخدام نسخة مصغّرة (~540px) لتقليل زمن الرفع والاستجابة مع إبقاء bitmapCopy عالية الدقة للقراءة
+                        val quickBitmap = createScaledCopy(bitmapCopy, QUICK_DETECT_MAX_WIDTH)
+                        val quickDetect = try {
+                            geminiSolver.detectProgrammingQuestion(quickBitmap)
+                        } finally {
+                            if (quickBitmap !== bitmapCopy && !quickBitmap.isRecycled) {
+                                quickBitmap.recycle()
+                            }
+                        }
                         val activeId = BubbleStateBus.state.value.activeQuestionId
                         val currentMode = BubbleStateBus.state.value.displayMode
 
@@ -639,6 +656,12 @@ class FloatingBubbleService : Service() {
 
                         if (!geminiSolver.isValidDetectedQuestion(quickDetect)) {
                             // إطار غير مهم أو دردشة أو كود معزول بدون سؤال: نراقب استمرار الخروج من صفحة السؤال لإبطال الحالة القديمة بأمان
+                            Log.d(
+                                TAG,
+                                "Stage1 rejected frame hash=$currentHash hasQ=${quickDetect.hasProgrammingQuestion} " +
+                                    "hasPrompt=${quickDetect.hasQuestionPrompt} hasChoices=${quickDetect.hasAnswerAreaOrChoices} " +
+                                    "isChat=${quickDetect.isChatOrMessagingOrFeed} kbd=${quickDetect.isKeyboardOpen} ms=${quickDetect.quickDetectDurationMs}"
+                            )
                             consecutiveNonQuestionFrames++
                             lastAnalyzedFrameHash = currentHash
                             val isActivelySolving = activePipelineJob?.isActive == true
@@ -661,7 +684,7 @@ class FloatingBubbleService : Service() {
                                     BubbleStateBus.state.value.pipelinePhase != PipelinePhase.COMPLETED
                                 )
                             if (!hasActiveValidQuestion && currentMode != BubbleDisplayMode.ERROR) {
-                                BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية")
+                                BubbleStateBus.setDiagnosticStatus("يراقب الشاشة في الخلفية (لم يُكتشف سؤال)")
                             }
                             delay(SCAN_INTERVAL_IDLE_MS)
                             continue
@@ -784,6 +807,12 @@ class FloatingBubbleService : Service() {
 
                         // نسخة مستقلة للقراءة لمنع إعادة تدوير الـ Bitmap أثناء عمل Coroutine أخرى
                         val readBitmapCopy = bitmapCopy.copy(bitmapCopy.config ?: Bitmap.Config.ARGB_8888, false)
+                        if (readBitmapCopy == null) {
+                            Log.w(TAG, "Failed to allocate readBitmapCopy — skipping frame safely")
+                            lastAnalyzedFrameHash = 0L
+                            delay(SCAN_INTERVAL_IDLE_MS)
+                            continue
+                        }
                         recycleInFinally = false
                         val pipelineJob = serviceScope.launch {
                             var detectMs = quickDetect.quickDetectDurationMs
@@ -936,18 +965,35 @@ class FloatingBubbleService : Service() {
                         pipelineJob.join()
                     } catch (e: TimeoutCancellationException) {
                         Log.w(TAG, "Quick detection timed out — backing off", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
                         lastAnalyzedFrameHash = 0L
                         pendingFrameHash = 0L
-                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                        BubbleStateBus.setDiagnosticStatus("انتهت مهلة فحص الشاشة — جارٍ إعادة المحاولة")
+                        nextDelayMs = computeQuickDetectBackoffMs(consecutiveErrors)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.w(TAG, "Quick detection failed — will retry", e)
-                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
-                        lastAnalyzedFrameHash = 0L
+                        val action = geminiSolver.classifyAiFailure(e)
+                        val isAuthError = e.message.orEmpty().let { msg ->
+                            msg.contains("app check", ignoreCase = true) ||
+                                msg.contains("403") ||
+                                msg.contains("401")
+                        }
+                        Log.e(TAG, "Quick detection failed (action=$action): ${e.message}", e)
+                        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
+                        lastAnalyzedFrameHash = if (action == com.example.ai.AiFailureAction.FAIL_FAST && isAuthError) {
+                            currentHash
+                        } else {
+                            0L
+                        }
                         pendingFrameHash = 0L
-                        nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                        val statusMsg = when {
+                            isAuthError -> "تعذّر التحقق من صلاحية الذكاء الاصطناعي (App Check/Auth)"
+                            e is java.io.IOException -> "تعذّر الاتصال بالإنترنت — جارٍ إعادة المحاولة"
+                            else -> "تعذّر فحص الشاشة مؤقتاً: ${e.message?.take(60) ?: "خطأ غير معروف"}"
+                        }
+                        BubbleStateBus.setDiagnosticStatus(statusMsg)
+                        nextDelayMs = computeQuickDetectBackoffMs(consecutiveErrors)
                     } finally {
                         if (recycleInFinally) {
                             bitmapCopy.recycle()
@@ -1301,18 +1347,27 @@ class FloatingBubbleService : Service() {
             }
         }
 
-        bubbleRoot = root
-        iconContainerRef = iconContainer
-        robotIconRef = icon
-        answerPillText = pillText
-        closeButton = close
-
         try {
             windowManager?.addView(root, layoutParams)
-        } catch (_: Exception) {
+            bubbleRoot = root
+            iconContainerRef = iconContainer
+            robotIconRef = icon
+            answerPillText = pillText
+            closeButton = close
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to attach floating bubble view to WindowManager", e)
+            clearBubbleViewRefs()
             BubbleStateBus.setServiceRunning(false)
             stopSelf()
         }
+    }
+
+    private fun clearBubbleViewRefs() {
+        bubbleRoot = null
+        iconContainerRef = null
+        robotIconRef = null
+        answerPillText = null
+        closeButton = null
     }
 
     private fun observeBubbleState() {
@@ -1582,6 +1637,8 @@ class FloatingBubbleService : Service() {
         private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
         private const val FRAME_CAPTURE_THROTTLE_MS = 220L
         private const val MAX_CAPTURE_WIDTH = 960
+        private const val QUICK_DETECT_MAX_WIDTH = 540
+        private const val QUICK_DETECT_MAX_BACKOFF_MS = 8_000L
 
         internal fun resolveMissingConsentMessage(
             consentState: CaptureConsentState,
@@ -1670,6 +1727,27 @@ class FloatingBubbleService : Service() {
             val safeAttempt = attempt.coerceAtLeast(1)
             val multiplier = 1L shl (safeAttempt - 1).coerceAtMost(6)
             return (baseMs * multiplier).coerceAtMost(maxMs)
+        }
+
+        internal fun computeQuickDetectBackoffMs(attempt: Int): Long {
+            return computeExponentialBackoffMs(
+                attempt = attempt,
+                baseMs = 1_000L,
+                maxMs = QUICK_DETECT_MAX_BACKOFF_MS
+            )
+        }
+
+        internal fun createScaledCopy(source: Bitmap, maxWidth: Int): Bitmap {
+            if (source.isRecycled || maxWidth <= 0 || source.width <= maxWidth) {
+                return source
+            }
+            val ratio = maxWidth.toFloat() / source.width.toFloat()
+            val targetH = (source.height * ratio).roundToInt().coerceAtLeast(1)
+            return try {
+                Bitmap.createScaledBitmap(source, maxWidth, targetH, true)
+            } catch (_: Exception) {
+                source
+            }
         }
 
         fun start(context: Context) {
