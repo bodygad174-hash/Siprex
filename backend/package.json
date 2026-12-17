@@ -1,0 +1,15 @@
+{
+  "name": "siprex-openrouter-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Secure Firebase Cloud Functions / Cloud Run proxy for Siprex parallel OpenRouter failover",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/proxy.test.mjs"
+  }
+}

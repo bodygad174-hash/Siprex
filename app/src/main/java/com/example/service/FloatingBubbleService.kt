@@ -134,6 +134,8 @@ class FloatingBubbleService : Service() {
     private var pipelineGeneration: Long = 0L
     private var cachedDetectionHash: Long = 0L
     private var cachedDetection: QuestionDetectionResult? = null
+    @Volatile
+    private var nextPipelineAllowedAtMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -491,14 +493,18 @@ class FloatingBubbleService : Service() {
                     )
                     val cropped = try {
                         rawBitmap.copyPixelsFromBuffer(buffer)
-                        Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+                        if (rawBitmap.width == image.width && rawBitmap.height == image.height) {
+                            rawBitmap
+                        } else {
+                            Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+                        }
                     } catch (e: Exception) {
                         if (!rawBitmap.isRecycled) {
                             rawBitmap.recycle()
                         }
                         throw e
                     }
-                    if (cropped != rawBitmap && !rawBitmap.isRecycled) {
+                    if (cropped !== rawBitmap && !rawBitmap.isRecycled) {
                         rawBitmap.recycle()
                     }
                     synchronized(frameLock) {
@@ -633,8 +639,22 @@ class FloatingBubbleService : Service() {
                     val captureAgeMs = (stageStartMs - lastFrameCapturedAtMs).coerceAtLeast(0L)
                     var recycleInFinally = true
                     try {
-                        // المرحلة 1: اكتشاف سريع باستخدام نسخة مصغّرة (~540px) لتقليل زمن الرفع والاستجابة مع إبقاء bitmapCopy عالية الدقة للقراءة
-                        val quickBitmap = createScaledCopy(bitmapCopy, QUICK_DETECT_MAX_WIDTH)
+                        // إذا كان هناك تحليل جارٍ لنفس الإطار أو تأخير أسي بعد خطأ عابر، ننتظر بهدوء دون حرق طلبات إضافية
+                        val inFlightJob = activePipelineJob
+                        if (inFlightJob?.isActive == true && lastAnalyzedFrameHash == currentHash) {
+                            delay(SCAN_INTERVAL_SHOWN_MS)
+                            continue
+                        }
+                        val backoffWaitMs = nextPipelineAllowedAtMs - System.currentTimeMillis()
+                        if (backoffWaitMs > 0L) {
+                            delay(backoffWaitMs.coerceAtMost(SCAN_INTERVAL_MONITOR_MS))
+                            continue
+                        }
+
+                        // المرحلة 1: تصغير الصورة خارج الخيط الرئيسي لتجنب أي لاج بالواجهة قبل الاكتشاف السريع
+                        val quickBitmap = withContext(Dispatchers.Default) {
+                            createScaledCopy(bitmapCopy, QUICK_DETECT_MAX_WIDTH)
+                        }
                         val quickDetect = try {
                             geminiSolver.detectProgrammingQuestion(quickBitmap)
                         } finally {
@@ -693,19 +713,23 @@ class FloatingBubbleService : Service() {
                         consecutiveNonQuestionFrames = 0
                         val detectedId = resolveQuickQuestionId(quickDetect.questionId, currentHash)
 
-                        // السؤال مكتمل بالفعل (أجاب الطالب إجابة صحيحة) -> تجاهل تام وانتظار سؤال جديد
-                        if (detectedId in completedQuestionIds) {
+                        // السؤال مكتمل بالفعل -> التحقق فقط بمعرّفات المحتوى الحقيقية (cf_...) أو بصمة الإطار الدقيقة حتى لا تصطدم أسئلة مختلفة
+                        val isCompletedQuestion = isQuestionCompleted(
+                            detectedId = detectedId,
+                            completedIds = completedQuestionIds
+                        )
+                        if (isCompletedQuestion) {
                             lastAnalyzedFrameHash = currentHash
-                            delay(SCAN_INTERVAL_SHOWN_MS)
+                            delay(SCAN_INTERVAL_MONITOR_MS)
                             continue
                         }
 
-                        // مراقبة خفية لإجابة المستخدم على السؤال الحالي المقفل (دون إعادة إظهار مراحل الاكتشاف أو الحل)
+                        // مراقبة خفية لإجابة المستخدم على السؤال الحالي المقفل (دون إعادة إظهار مراحل الاكتشاف أو الحل أو استهلاك الحصة بسرعة)
                         if (lockedQuestionFingerprint.isNotEmpty() && detectedId == lockedQuestionFingerprint) {
                             val currentPhase = BubbleStateBus.state.value.pipelinePhase
                             if (currentPhase == PipelinePhase.SOLVING) {
                                 lastAnalyzedFrameHash = currentHash
-                                delay(SCAN_INTERVAL_SHOWN_MS)
+                                delay(SCAN_INTERVAL_MONITOR_MS)
                                 continue
                             }
                             recycleInFinally = false
@@ -733,7 +757,12 @@ class FloatingBubbleService : Service() {
                                         UserAnswerCheck.CORRECT -> {
                                             if (checkResult.isCurrentQuestionAnswered) {
                                                 // إكمال صامت تماماً: لا فقاعة ولا رسالة نجاح
-                                                completedQuestionIds.add(detectedId)
+                                                if (detectedId.startsWith("cf_")) {
+                                                    completedQuestionIds.add(detectedId)
+                                                }
+                                                if (detection.questionId.startsWith("cf_")) {
+                                                    completedQuestionIds.add(detection.questionId)
+                                                }
                                                 clearQuestionLock()
                                                 BubbleStateBus.markQuestionCompleted(detectedId)
                                             } else {
@@ -767,7 +796,7 @@ class FloatingBubbleService : Service() {
                                     }
                                 }
                                 lastAnalyzedFrameHash = currentHash
-                                nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                                nextDelayMs = SCAN_INTERVAL_MONITOR_MS
                             } finally {
                                 bitmapCopy.recycle()
                             }
@@ -805,14 +834,17 @@ class FloatingBubbleService : Service() {
                         activePipelineJob?.cancel()
                         val activeHint: String? = null
 
-                        // نسخة مستقلة للقراءة لمنع إعادة تدوير الـ Bitmap أثناء عمل Coroutine أخرى
-                        val readBitmapCopy = bitmapCopy.copy(bitmapCopy.config ?: Bitmap.Config.ARGB_8888, false)
+                        // نسخة مستقلة خارج الخيط الرئيسي للقراءة لمنع لاج الواجهة أو إعادة تدوير الـ Bitmap أثناء عمل Coroutine أخرى
+                        val readBitmapCopy = withContext(Dispatchers.Default) {
+                            bitmapCopy.copy(bitmapCopy.config ?: Bitmap.Config.ARGB_8888, false)
+                        }
                         if (readBitmapCopy == null) {
                             Log.w(TAG, "Failed to allocate readBitmapCopy — skipping frame safely")
                             lastAnalyzedFrameHash = 0L
                             delay(SCAN_INTERVAL_IDLE_MS)
                             continue
                         }
+                        lastAnalyzedFrameHash = currentHash
                         recycleInFinally = false
                         val pipelineJob = serviceScope.launch {
                             var detectMs = quickDetect.quickDetectDurationMs
@@ -904,9 +936,13 @@ class FloatingBubbleService : Service() {
                                     return@launch
                                 }
 
+                                val canonical = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.questionId
+                                if (canonical != null && canonical.startsWith("cf_") && isQuestionCompleted(canonical, completedQuestionIds)) {
+                                    BubbleStateBus.markQuestionCompleted(canonical)
+                                }
                                 consecutiveErrors = 0
+                                nextPipelineAllowedAtMs = 0L
                                 lastAnalyzedFrameHash = currentHash
-                                nextDelayMs = if (solved == null) SCAN_INTERVAL_IDLE_MS else SCAN_INTERVAL_SHOWN_MS
                             } catch (e: TimeoutCancellationException) {
                                 if (generation != pipelineGeneration) return@launch
                                 Log.w(TAG, "Three-stage pipeline timed out — retrying silently", e)
@@ -919,35 +955,38 @@ class FloatingBubbleService : Service() {
                                 } else {
                                     BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
                                 }
-                                nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                                nextPipelineAllowedAtMs = System.currentTimeMillis() + computeExponentialBackoffMs(consecutiveErrors)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
                                 if (generation != pipelineGeneration) return@launch
+                                val providerError = com.example.ai.AIErrorClassifier.classifyBlocking(e)
+                                val diagnosticMsg = com.example.ai.AIErrorClassifier.diagnosticMessageArabic(providerError)
                                 val isTransient = geminiSolver.isTransientAiFailure(e) ||
-                                    e is java.io.IOException
+                                    e is java.io.IOException ||
+                                    e is com.example.ai.ParallelFallbackFailedException
                                 if (isTransient) {
-                                    Log.w(TAG, "Three-stage pipeline transient error — retrying silently", e)
+                                    Log.w(TAG, "Three-stage pipeline transient error: ${e.message}", e)
                                     consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
                                     lastAnalyzedFrameHash = 0L
                                     pendingFrameHash = 0L
-                                    BubbleStateBus.setDiagnosticStatus("تعذّر الاتصال مؤقتاً — جارٍ المحاولة")
+                                    BubbleStateBus.setDiagnosticStatus(diagnosticMsg)
                                     if (lockedQuestionFingerprint.isEmpty()) {
                                         BubbleStateBus.hideForNoQuestion()
                                     } else {
                                         BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
                                     }
-                                    nextDelayMs = computeExponentialBackoffMs(consecutiveErrors)
+                                    nextPipelineAllowedAtMs = System.currentTimeMillis() + computeExponentialBackoffMs(consecutiveErrors)
                                 } else {
-                                    Log.e(TAG, "Three-stage pipeline non-transient error — pausing retries for this frame", e)
+                                    Log.e(TAG, "Three-stage pipeline error ($diagnosticMsg): ${e.message}", e)
                                     lastAnalyzedFrameHash = currentHash
-                                    BubbleStateBus.setDiagnosticStatus("تعذّر التحقق من الاتصال أو الصلاحية")
+                                    BubbleStateBus.setDiagnosticStatus(diagnosticMsg)
                                     if (lockedQuestionFingerprint.isEmpty()) {
                                         BubbleStateBus.hideForNoQuestion()
                                     } else {
                                         BubbleStateBus.hideAndMonitorAnswer(lockedQuestionFingerprint)
                                     }
-                                    nextDelayMs = SCAN_INTERVAL_SHOWN_MS
+                                    nextPipelineAllowedAtMs = 0L
                                 }
                             } finally {
                                 if (generation == pipelineGeneration) {
@@ -962,7 +1001,7 @@ class FloatingBubbleService : Service() {
                             }
                         }
                         activePipelineJob = pipelineJob.takeIf { it.isActive }
-                        pipelineJob.join()
+                        nextDelayMs = SCAN_INTERVAL_SHOWN_MS
                     } catch (e: TimeoutCancellationException) {
                         Log.w(TAG, "Quick detection timed out — backing off", e)
                         consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
@@ -973,26 +1012,23 @@ class FloatingBubbleService : Service() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        val providerError = com.example.ai.AIErrorClassifier.classifyBlocking(e)
                         val action = geminiSolver.classifyAiFailure(e)
-                        val isAuthError = e.message.orEmpty().let { msg ->
-                            msg.contains("app check", ignoreCase = true) ||
-                                msg.contains("403") ||
-                                msg.contains("401")
-                        }
-                        Log.e(TAG, "Quick detection failed (action=$action): ${e.message}", e)
+                        Log.e(TAG, "Quick detection failed ($providerError / action=$action): ${e.message}", e)
                         consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
-                        lastAnalyzedFrameHash = if (action == com.example.ai.AiFailureAction.FAIL_FAST && isAuthError) {
+                        lastAnalyzedFrameHash = if (action == com.example.ai.AiFailureAction.FAIL_FAST &&
+                            (providerError is com.example.ai.AiProviderError.Unauthorized ||
+                                providerError is com.example.ai.AiProviderError.Forbidden ||
+                                providerError is com.example.ai.AiProviderError.InsufficientCredits)
+                        ) {
                             currentHash
                         } else {
                             0L
                         }
                         pendingFrameHash = 0L
-                        val statusMsg = when {
-                            isAuthError -> "تعذّر التحقق من صلاحية الذكاء الاصطناعي (App Check/Auth)"
-                            e is java.io.IOException -> "تعذّر الاتصال بالإنترنت — جارٍ إعادة المحاولة"
-                            else -> "تعذّر فحص الشاشة مؤقتاً: ${e.message?.take(60) ?: "خطأ غير معروف"}"
-                        }
-                        BubbleStateBus.setDiagnosticStatus(statusMsg)
+                        BubbleStateBus.setDiagnosticStatus(
+                            com.example.ai.AIErrorClassifier.diagnosticMessageArabic(providerError)
+                        )
                         nextDelayMs = computeQuickDetectBackoffMs(consecutiveErrors)
                     } finally {
                         if (recycleInFinally) {
@@ -1096,6 +1132,7 @@ class FloatingBubbleService : Service() {
             lastAnalyzedFrameHash = 0L
             pendingFrameHash = 0L
             pendingFrameStableSinceMs = 0L
+            nextPipelineAllowedAtMs = 0L
             completedQuestionIds.clear()
             clearQuestionLock()
             val proj = mediaProjection
@@ -1633,6 +1670,7 @@ class FloatingBubbleService : Service() {
         private const val STABILITY_CHECK_STEP_MS = 90L
         private const val SCAN_INTERVAL_IDLE_MS = 220L
         private const val SCAN_INTERVAL_SHOWN_MS = 900L
+        private const val SCAN_INTERVAL_MONITOR_MS = 1_800L
         private const val SCAN_INTERVAL_UNCHANGED_MS = 180L
         private const val SCAN_INTERVAL_KEYBOARD_MS = 600L
         private const val FRAME_CAPTURE_THROTTLE_MS = 220L
@@ -1717,6 +1755,15 @@ class FloatingBubbleService : Service() {
                 return "q_$frameHash"
             }
             return trimmed
+        }
+
+        internal fun isQuestionCompleted(detectedId: String, completedIds: Set<String>): Boolean {
+            if (detectedId.isBlank()) return false
+            // فقط البصمة الدلالية الكاملة cf_... أو بصمة الإطار الدقيقة q_<digits> تمنع إعادة العرض،
+            // أما المعرّفات الموضوعية العامة من المرحلة 1 (مثل q_js_loop) فلا تحجب أسئلة جديدة.
+            val isStrictId = detectedId.startsWith("cf_") ||
+                (detectedId.startsWith("q_") && detectedId.removePrefix("q_").toLongOrNull() != null)
+            return isStrictId && detectedId in completedIds
         }
 
         internal fun computeExponentialBackoffMs(

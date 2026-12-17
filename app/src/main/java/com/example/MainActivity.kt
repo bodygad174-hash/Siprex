@@ -82,6 +82,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.SecretProvidersRegistry
 import com.example.ai.configureAppCheck
 import com.example.service.BubbleStateBus
 import com.example.service.CaptureConsentState
@@ -436,6 +437,17 @@ private fun TofasAssistantApp() {
                                     )
                                 }
                             }
+
+                            val providersSummary = remember {
+                                SecretProvidersRegistry.describeActiveProvidersSummaryArabic()
+                            }
+                            Text(
+                                text = providersSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.testTag("active_ai_providers_text")
+                            )
 
                             if (bubbleState.isServiceRunning) {
                                 val remainingLabel = bubbleState.sessionEndsAtMillis?.let { endsAt ->

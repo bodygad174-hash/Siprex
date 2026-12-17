@@ -499,9 +499,25 @@ object BubbleStateBus {
         value = value.replace(Regex("^[1-9A-Da-d]\\s*[•\\-:)\\]]\\s*"), "")
         value = value.replace(Regex("^[1-9A-Da-d]\\.\\s+"), "")
 
-        // إزالة أقواس خارجية متبقية فقط إن كانت تحيط بكل القيمة ولا تحتوي على عدة أسطر كود
-        if (!value.contains("\n") && value.startsWith("(") && value.endsWith(")") && value.length > 2) {
-            value = value.substring(1, value.length - 1).trim()
+        // إزالة أقواس خارجية متبقية فقط في الخيارات القصيرة (وليس الكود) وعندما يطابق القوس الأول القوس الأخير فعلاً
+        if (!preserveNewlines && !value.contains("\n") && value.startsWith("(") && value.endsWith(")") && value.length > 2) {
+            var depth = 0
+            var matchesWholeValue = true
+            for (i in value.indices) {
+                when (value[i]) {
+                    '(' -> depth++
+                    ')' -> {
+                        depth--
+                        if (depth == 0 && i < value.lastIndex) {
+                            matchesWholeValue = false
+                            break
+                        }
+                    }
+                }
+            }
+            if (matchesWholeValue && depth == 0) {
+                value = value.substring(1, value.length - 1).trim()
+            }
         }
 
         return value.trim()

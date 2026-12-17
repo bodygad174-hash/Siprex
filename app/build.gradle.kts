@@ -20,6 +20,44 @@ android {
     versionName = "2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val dotEnvMap: Map<String, String> = rootProject.file(".env")
+      .takeIf { it.exists() }
+      ?.readLines()
+      ?.mapNotNull { line ->
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || !trimmed.contains("=")) null
+        else {
+          val idx = trimmed.indexOf('=')
+          val k = trimmed.substring(0, idx).trim()
+          val v = trimmed.substring(idx + 1).trim().trim('"').trim('\'')
+          k to v
+        }
+      }
+      ?.toMap()
+      ?: emptyMap()
+
+    fun readSecretValue(name: String): String {
+      val raw = System.getenv(name)
+        ?: project.findProperty(name)?.toString()
+        ?: dotEnvMap[name]
+        ?: ""
+      val cleaned = raw.trim().trim('"').trim('\'')
+      val normalized = if (
+        cleaned.isBlank() ||
+        cleaned.equals("UNCONFIGURED", ignoreCase = true) ||
+        cleaned.startsWith("YOUR_", ignoreCase = true)
+      ) {
+        ""
+      } else {
+        cleaned
+      }
+      return normalized.replace("\\", "\\\\").replace("\"", "\\\"")
+    }
+
+    buildConfigField("String", "OPENROUTER_PROXY_URL", "\"${readSecretValue("OPENROUTER_PROXY_URL")}\"")
+    buildConfigField("String", "OPENAI_API_KEY", "\"${readSecretValue("OPENAI_API_KEY")}\"")
+    buildConfigField("String", "OPENROUTER_GEMINI_HYDROGEN_API_KEY", "\"${readSecretValue("OPENROUTER_GEMINI_HYDROGEN_API_KEY")}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -76,6 +114,9 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("OPENROUTER_PROXY_URL")
+  ignoreList.add("OPENAI_API_KEY")
+  ignoreList.add("OPENROUTER_GEMINI_HYDROGEN_API_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

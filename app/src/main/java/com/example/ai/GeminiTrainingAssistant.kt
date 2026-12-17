@@ -135,7 +135,11 @@ data class ScreenScanResult(
  */
 class GeminiTrainingAssistant(
     internal val modelRouter: ModelRouter = ModelRouter(),
-    internal val metrics: PipelineMetrics = PipelineMetrics()
+    internal val metrics: PipelineMetrics = PipelineMetrics(),
+    internal val openRouterProvider: OpenRouterProvider = OpenRouterProvider(),
+    internal val usageTracker: AIUsageTracker = AIUsageTracker(),
+    internal val questionSessionManager: QuestionSessionManager = QuestionSessionManager(),
+    internal val answerValidator: AnswerValidator = AnswerValidator()
 ) {
 
     // ---------- المرحلة 1: Quick Detect صارم (يرفض المحادثات والكود المعزول) ----------
@@ -311,12 +315,11 @@ class GeminiTrainingAssistant(
             modelName = spec.modelId,
             systemInstruction = content {
                 text(
-                    "مهمتك الوحيدة والفورية: تحقّق بصرامة إن كانت الشاشة تعرض سؤالاً تعليمياً أو برمجياً حقيقياً ومكتملاً.\n" +
-                        "- أعد hasProgrammingQuestion = false فوراً إذا كانت الشاشة: محادثة/تطبيق مراسلة، رسالة تحتوي على كلمة برمجية أو مقطع كود معزول، منشوراً اجتماعياً، صفحة ويب عادية، إشعاراً، إعدادات، قائمة، أو سؤالاً ناقصاً غير واضح.\n" +
-                        "- أعد isChatOrMessagingOrFeed = true لأي شاشة محادثة أو رسائل أو منشورات اجتماعية.\n" +
-                        "- الشرط الأساسي لـ hasProgrammingQuestion = true هو وجود نص سؤال أو مهمة تعليمية صريحة (hasQuestionPrompt = true) ومكتملة خارج تطبيقات المراسلة والمنشورات.\n" +
-                        "- اضبط hasAnswerAreaOrChoices = true كإشارة داعمة عند وجود اختيارات أو حقل إدخال إجابة، ولكن وجود منطقة إجابة وحدها بدون نص سؤال صريح لا يُعد سؤالاً صالحاً.\n" +
-                        "- إذا كنت غير متأكد، أعد hasProgrammingQuestion = false.\n" +
+                    "مهمتك الوحيدة والفورية: تحقّق إن كانت الشاشة تعرض سؤالاً برمجياً أو تعليمياً أو تدريبياً من أي نوع.\n" +
+                        "- أعد hasProgrammingQuestion = true و hasQuestionPrompt = true فوراً عند وجود أي سؤال برمجة، تتبّع كود، استخراج ناتج، تصحيح خطأ، إكمال كود، اختبار برمجي/تعليمي على منصة ويب أو تطبيق (مثل Tofas وSprix وغيرها)، اختيار من متعدد، رياضيات، أو مهمة برمجية مع خيارات أو حقل إدخال أو زر تحقق/إرسال.\n" +
+                        "- اعتبر وجود عنوان تمرين أو نص مشكلة برمجية أو مقطع كود مصحوباً بسؤال أو خيارات أو حقل كتابة/إجابة سؤالاً مكتملاً وصالحاً (hasQuestionPrompt = true) حتى لو لم ينتهِ بعلامة استفهام.\n" +
+                        "- اضبط hasAnswerAreaOrChoices = true عند وجود اختيارات أو حقل إدخال أو زر إرسال/تحقق.\n" +
+                        "- أعد hasProgrammingQuestion = false و isChatOrMessagingOrFeed = true فقط إذا كانت الشاشة بوضوح تطبيق مراسلة/دردشة، منشوراً اجتماعياً، إشعارات، إعدادات الهاتف، أو شاشة لا تحتوي على أي سؤال أو تمرين.\n" +
                         "- لا تستخرج النص ولا تحل السؤال."
                 )
             },
@@ -346,6 +349,30 @@ class GeminiTrainingAssistant(
     private val primarySolveModel by lazy { createSolveModel(standardSolveDecision.primary) }
     private val fallbackSolveModel by lazy { createSolveModel(standardSolveDecision.fallback) }
     private val advancedSolveModel by lazy { createSolveModel(advancedSolveDecision.primary) }
+
+    internal val orchestrator: AIOrchestrator by lazy {
+        AIOrchestrator(
+            primaryClient = object : PrimaryVisionAndSolveClient {
+                override suspend fun quickDetect(screenshot: Bitmap): QuickDetectionResult =
+                    detectProgrammingQuestionPrimary(screenshot)
+
+                override suspend fun readQuestions(screenshot: Bitmap, knownQuestionId: String): QuestionDetectionResult =
+                    readQuestionTextPrimary(screenshot, knownQuestionId)
+
+                override suspend fun solveQuestions(
+                    detection: QuestionDetectionResult,
+                    activeQuestionHint: String?
+                ): ScreenScanResult = solveExtractedQuestionsPrimary(detection, activeQuestionHint)
+            },
+            openRouterTransport = openRouterProvider,
+            parseQuickFn = ::parseQuickDetectionResponse,
+            parseDetectFn = ::parseDetectionResponse,
+            parseSolveFn = ::parseScreenScanResponse,
+            metrics = metrics,
+            usageTracker = usageTracker,
+            validator = answerValidator
+        )
+    }
 
     internal fun classifyAiFailure(e: Exception): AiFailureAction {
         if (e is CancellationException) {
@@ -481,23 +508,26 @@ class GeminiTrainingAssistant(
     }
 
     /**
-     * المرحلة 1 (منفصلة تماماً): اكتشاف سريع جداً لوجود سؤال برمجة فقط —
-     * تُستدعى لإظهار فقاعة «تم اكتشاف سؤال برمجة» فورياً قبل بدء استخراج النص أو الحل.
+     * المرحلة 1: اكتشاف سريع عبر AIOrchestrator (Gemini الأساسي أولاً ثم التبديل التلقائي عند تعذر الحصة/المعدل).
      */
     suspend fun detectProgrammingQuestion(screenshot: Bitmap): QuickDetectionResult {
+        return orchestrator.detectQuestion(screenshot)
+    }
+
+    internal suspend fun detectProgrammingQuestionPrimary(screenshot: Bitmap): QuickDetectionResult {
         val startedAtNs = System.nanoTime()
         val prompt = content {
             image(screenshot)
             text(
-                "هل يوجد سؤال برمجة أو تدريب تعليمي واضح ومكتمل على الشاشة (وليس محادثة أو كوداً معزولاً)؟ " +
+                "هل يوجد سؤال برمجة أو تدريب تعليمي أو تمرين كود على الشاشة (بما في ذلك منصات الويب والمحررات)؟ " +
                     "وهل لوحة المفاتيح مفتوحة؟ أعد جميع الحقول المطلوبة: " +
                     "hasProgrammingQuestion و hasQuestionPrompt و hasAnswerAreaOrChoices و isChatOrMessagingOrFeed و isKeyboardOpen و questionId."
             )
         }
 
         val rawResponse = executeWithRetryAndFallback(
-            maxPrimaryAttempts = 2,
-            baseRetryDelayMs = 300L,
+            maxPrimaryAttempts = 1,
+            baseRetryDelayMs = 250L,
             primaryTimeoutMs = QUICK_DETECT_PRIMARY_TIMEOUT_MS,
             fallbackTimeoutMs = QUICK_DETECT_FALLBACK_TIMEOUT_MS,
             primaryCall = {
@@ -528,9 +558,16 @@ class GeminiTrainingAssistant(
     }
 
     /**
-     * المرحلة 2 (منفصلة): قراءة واستخراج نص السؤال البرمجي كاملاً بعد ظهور فقاعة الاكتشاف.
+     * المرحلة 2 (منفصلة): قراءة واستخراج نص السؤال عبر AIOrchestrator مع دعم التحويل الاحتياطي.
      */
     suspend fun readQuestionText(
+        screenshot: Bitmap,
+        knownQuestionId: String = ""
+    ): QuestionDetectionResult {
+        return orchestrator.readQuestions(screenshot, knownQuestionId)
+    }
+
+    internal suspend fun readQuestionTextPrimary(
         screenshot: Bitmap,
         knownQuestionId: String = ""
     ): QuestionDetectionResult {
@@ -538,14 +575,14 @@ class GeminiTrainingAssistant(
         val prompt = content {
             image(screenshot)
             text(
-                "استخرج نص كل سؤال برمجة ظاهر كاملاً بالترتيب مع الكود والاختيارات بدقة. " +
+                "استخرج نص كل سؤال برمجة أو تدريب ظاهر كاملاً بالترتيب مع الكود والاختيارات بدقة. " +
                     "لا تقم بحل السؤال."
             )
         }
 
         val rawResponse = executeWithRetryAndFallback(
-            maxPrimaryAttempts = 2,
-            baseRetryDelayMs = 400L,
+            maxPrimaryAttempts = 1,
+            baseRetryDelayMs = 300L,
             primaryTimeoutMs = DETECT_PRIMARY_TIMEOUT_MS,
             fallbackTimeoutMs = DETECT_FALLBACK_TIMEOUT_MS,
             primaryCall = {
@@ -594,9 +631,30 @@ class GeminiTrainingAssistant(
     }
 
     /**
-     * المرحلة 2: حل الأسئلة المستخرجة نصياً فقط (دون إعادة إرسال الصورة إلى Gemini).
+     * المرحلة 3: حل الأسئلة عبر AIOrchestrator مع ذاكرة مؤقتة للأسئلة المتكررة والتحويل المتوازي عند تعذّر Gemini الأساسي.
      */
     suspend fun solveExtractedQuestions(
+        detection: QuestionDetectionResult,
+        activeQuestionHint: String? = null
+    ): ScreenScanResult {
+        if (activeQuestionHint.isNullOrBlank() && detection.questionId.startsWith("cf_")) {
+            questionSessionManager.getCachedSolution(detection.questionId)?.let { cached ->
+                Log.d(TAG, "Cache hit for verified solution ${detection.questionId}")
+                return cached
+            }
+        }
+        val solved = orchestrator.solveQuestions(detection, activeQuestionHint)
+        if (activeQuestionHint.isNullOrBlank() &&
+            solved.answers.isNotEmpty() &&
+            !solved.hasUncertainInfo &&
+            detection.questionId.startsWith("cf_")
+        ) {
+            questionSessionManager.cacheVerifiedSolution(detection.questionId, solved)
+        }
+        return solved
+    }
+
+    internal suspend fun solveExtractedQuestionsPrimary(
         detection: QuestionDetectionResult,
         activeQuestionHint: String? = null
     ): ScreenScanResult {
