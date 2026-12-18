@@ -12,6 +12,11 @@ object SessionPreferences {
     private const val KEY_SESSION_HOURS = "session_hours"
     private const val KEY_SESSION_ENDS_AT = "session_ends_at"
     private const val KEY_MONITORING_ACTIVE = "monitoring_active"
+    private const val KEY_AI_OPERATION_MODE = "ai_operation_mode"
+    private const val KEY_BACKEND_BASE_URL = "backend_base_url"
+    private const val KEY_DEVICE_INSTALL_ID = "device_install_id"
+    private const val KEY_DEVICE_SESSION_TOKEN = "device_session_token"
+    private const val KEY_OFFLINE_SELECTED_MODEL = "offline_selected_model"
 
     const val MIN_SESSION_HOURS = 1
     const val MAX_SESSION_HOURS = 72
@@ -86,6 +91,69 @@ object SessionPreferences {
             .edit()
             .putLong(KEY_SESSION_ENDS_AT, 0L)
             .putBoolean(KEY_MONITORING_ACTIVE, false)
+            .apply()
+    }
+
+    fun loadAiOperationModeKey(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_AI_OPERATION_MODE, "auto")
+            .orEmpty()
+            .ifBlank { "auto" }
+    }
+
+    fun saveAiOperationModeKey(context: Context, modeKey: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_AI_OPERATION_MODE, modeKey)
+            .apply()
+    }
+
+    fun loadBackendBaseUrl(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BACKEND_BASE_URL, "")
+            .orEmpty()
+            .trim()
+    }
+
+    fun saveBackendBaseUrl(context: Context, url: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_BACKEND_BASE_URL, url.trim())
+            .apply()
+    }
+
+    fun loadOrCreateDeviceInstallId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_INSTALL_ID, null)?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val created = "siprex-${java.util.UUID.randomUUID()}"
+        prefs.edit().putString(KEY_DEVICE_INSTALL_ID, created).apply()
+        return created
+    }
+
+    fun loadDeviceSessionToken(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DEVICE_SESSION_TOKEN, null)
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveDeviceSessionToken(context: Context, token: String?) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DEVICE_SESSION_TOKEN, token.orEmpty())
+            .apply()
+    }
+
+    fun loadSelectedOfflineModelId(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_OFFLINE_SELECTED_MODEL, "")
+            .orEmpty()
+    }
+
+    fun saveSelectedOfflineModelId(context: Context, modelId: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_OFFLINE_SELECTED_MODEL, modelId)
             .apply()
     }
 }

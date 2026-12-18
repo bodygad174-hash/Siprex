@@ -43,6 +43,15 @@ class AIOrchestrator(
     private val directFallbackTransport: DirectFallbackTransport = DirectOpenAICompatibleClient(),
     private val directProvidersProvider: () -> List<DirectProviderDescriptor> = {
         SecretProvidersRegistry.discoverConfiguredDirectProviders()
+    },
+    private val zeroCostProviders: List<SiprexAIProvider>? = null,
+    private val offlineProvider: SiprexAIProvider? = null,
+    private val backendClient: SiprexBackendClient? = null,
+    initialOperationMode: AiOperationMode = AiOperationMode.AUTO_CLOUD_THEN_OFFLINE,
+    private val routingMode: RoutingMode = if (zeroCostProviders != null || offlineProvider != null || backendClient != null) {
+        RoutingMode.ZERO_COST_SMART_SINGLE
+    } else {
+        RoutingMode.LEGACY_PARALLEL
     }
 ) {
     private val healthLock = Any()
@@ -52,8 +61,64 @@ class AIOrchestrator(
     private var parallelFailoversCount: Int = 0
     private var primaryRecoveriesCount: Int = 0
 
-    private val _status = MutableStateFlow(OrchestratorStatus())
+    private val _status = MutableStateFlow(
+        OrchestratorStatus(
+            openRouterConfigured = isOpenRouterAvailable(),
+            openRouterHealthState = if (isOpenRouterAvailable()) {
+                OpenRouterHealthState.STANDBY
+            } else {
+                OpenRouterHealthState.UNCONFIGURED
+            },
+            routingMode = routingMode,
+            operationMode = initialOperationMode,
+            freeOnlyVerified = true,
+            paidFallbackAllowed = false,
+            billingEnabled = false,
+            cloudAvailable = backendClient?.isConfigured() == true || isOpenRouterAvailable(),
+            offlineAvailable = offlineProvider != null
+        )
+    )
     val status: StateFlow<OrchestratorStatus> = _status.asStateFlow()
+
+    fun setOperationMode(mode: AiOperationMode) {
+        _status.update { it.copy(operationMode = mode) }
+    }
+
+    suspend fun refreshZeroCostStatus(forceCatalogRefresh: Boolean = false) {
+        val offlineRuntime = runCatching { offlineProvider?.getProviderStatus() }.getOrNull()
+        val backendStatus = runCatching { backendClient?.fetchStatus() }.getOrNull()
+        val client = backendClient
+        val catalog = if (client != null && client.isConfigured()) {
+            runCatching { client.fetchVerifiedFreeModels(forceCatalogRefresh) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val combinedProviders = buildList {
+            if (backendStatus != null && backendStatus.providers.isNotEmpty()) {
+                addAll(backendStatus.providers)
+            } else if (!zeroCostProviders.isNullOrEmpty()) {
+                zeroCostProviders.forEach { p ->
+                    runCatching { p.getProviderStatus() }.getOrNull()?.let { add(it) }
+                }
+            }
+            offlineRuntime?.let { add(it) }
+        }
+        _status.update {
+            it.copy(
+                routingMode = routingMode,
+                freeOnlyVerified = true,
+                paidFallbackAllowed = false,
+                billingEnabled = false,
+                quotaSnapshot = backendStatus?.quota ?: it.quotaSnapshot,
+                cloudAvailable = backendStatus?.ok == true || combinedProviders.any { p -> p.providerId != "local_offline" && p.configured && p.enabled },
+                offlineAvailable = offlineRuntime?.healthy == true || offlineRuntime?.configured == true,
+                offlineStatusSummary = offlineRuntime?.statusMessage ?: it.offlineStatusSummary,
+                providerStatuses = if (combinedProviders.isNotEmpty()) combinedProviders else it.providerStatuses,
+                verifiedFreeCatalog = if (catalog.isNotEmpty()) catalog else it.verifiedFreeCatalog,
+                lastConnectionError = backendStatus?.errorMessage
+            )
+        }
+    }
 
     private val independentVerifier = IndependentVerifier { questions, candA, candB ->
         runIndependentVerification(questions, candA, candB)
@@ -65,7 +130,8 @@ class AIOrchestrator(
     private val parallelFallbackManager = ParallelFallbackManager(
         transport = openRouterTransport,
         usageTracker = usageTracker,
-        parseResultFn = parseSolveFn
+        parseResultFn = parseSolveFn,
+        nowMsFn = nowMsFn
     )
 
     private fun beginRequestRoute(): PrimaryHealthState = synchronized(healthLock) {
@@ -95,13 +161,17 @@ class AIOrchestrator(
                 Log.i(ORCH_TAG, "Smart Recovery: Primary Gemini recovered cleanly")
             }
             _status.update {
+                val configured = isOpenRouterAvailable()
                 it.copy(
                     primaryHealthState = PrimaryHealthState.HEALTHY,
                     cooldownUntilMs = 0L,
                     lastPrimaryError = null,
                     lastActiveProvider = ProviderKind.GEMINI_PRIMARY,
                     primaryRecoveriesCount = primaryRecoveriesCount,
-                    sessionCostUsd = usageTracker.currentSessionCostUsd()
+                    sessionCostUsd = usageTracker.currentSessionCostUsd(),
+                    openRouterConfigured = configured,
+                    lastConnectionError = null,
+                    lastVerificationError = null
                 )
             }
         }
@@ -133,6 +203,12 @@ class AIOrchestrator(
     }
 
     suspend fun detectQuestion(screenshot: Bitmap): QuickDetectionResult {
+        if (routingMode == RoutingMode.ZERO_COST_SMART_SINGLE && _status.value.operationMode == AiOperationMode.OFFLINE_ONLY) {
+            return QuickDetectionResult(hasProgrammingQuestion = false, isKeyboardOpen = false, questionId = "offline_mode")
+        }
+        if (routingMode == RoutingMode.ZERO_COST_SMART_SINGLE && backendClient != null && backendClient.isConfigured()) {
+            return detectQuestionViaZeroCostBackend(screenshot)
+        }
         val route = beginRequestRoute()
         if (route != PrimaryHealthState.COOLDOWN) {
             val startedNs = System.nanoTime()
@@ -172,6 +248,19 @@ class AIOrchestrator(
     }
 
     suspend fun readQuestions(screenshot: Bitmap, knownQuestionId: String): QuestionDetectionResult {
+        if (routingMode == RoutingMode.ZERO_COST_SMART_SINGLE && _status.value.operationMode == AiOperationMode.OFFLINE_ONLY) {
+            return QuestionDetectionResult(
+                hasProgrammingQuestion = false,
+                readSucceeded = false,
+                isKeyboardOpen = false,
+                questionId = knownQuestionId,
+                questions = emptyList(),
+                errorMessage = "الوضع المحلي مفعّل — يرجى إدخال أو نسخ نص السؤال للتحليل المحلي"
+            )
+        }
+        if (routingMode == RoutingMode.ZERO_COST_SMART_SINGLE && backendClient != null && backendClient.isConfigured()) {
+            return readQuestionsViaZeroCostBackend(screenshot, knownQuestionId)
+        }
         val route = beginRequestRoute()
         if (route != PrimaryHealthState.COOLDOWN) {
             val startedNs = System.nanoTime()
@@ -211,7 +300,8 @@ class AIOrchestrator(
 
     suspend fun solveQuestions(
         detection: QuestionDetectionResult,
-        activeQuestionHint: String? = null
+        activeQuestionHint: String? = null,
+        multimodalImageDataUrl: String? = null
     ): ScreenScanResult {
         if (!detection.readSucceeded || detection.questions.isEmpty()) {
             return ScreenScanResult(
@@ -223,6 +313,10 @@ class AIOrchestrator(
                 answers = emptyList(),
                 questionFingerprint = detection.questionId
             )
+        }
+
+        if (routingMode == RoutingMode.ZERO_COST_SMART_SINGLE) {
+            return solveZeroCostSmartSingle(detection, activeQuestionHint, multimodalImageDataUrl)
         }
 
         val route = beginRequestRoute()
@@ -249,14 +343,15 @@ class AIOrchestrator(
                 return solveWithParallelOpenRouter(
                     detection = detection,
                     activeQuestionHint = activeQuestionHint,
-                    primaryError = AiProviderError.UnknownError("primary_validation_incomplete")
+                    primaryError = AiProviderError.UnknownError("primary_validation_incomplete"),
+                    multimodalImageDataUrl = multimodalImageDataUrl
                 )
             } catch (e: CancellationException) {
                 if (e is kotlinx.coroutines.TimeoutCancellationException) {
                     val err = AIErrorClassifier.classify(e)
                     usageTracker.recordCall(ProviderKind.GEMINI_PRIMARY, success = false, latencyMs = (System.nanoTime() - startedNs) / 1_000_000L)
                     markPrimaryFailed(err)
-                    return solveWithParallelOpenRouter(detection, activeQuestionHint, err)
+                    return solveWithParallelOpenRouter(detection, activeQuestionHint, err, multimodalImageDataUrl)
                 }
                 throw e
             } catch (e: Exception) {
@@ -267,19 +362,20 @@ class AIOrchestrator(
                 }
                 Log.w(ORCH_TAG, "Primary Gemini failed (${err::class.simpleName}) -> switching to OpenRouter parallel models")
                 markPrimaryFailed(err)
-                return solveWithParallelOpenRouter(detection, activeQuestionHint, err)
+                return solveWithParallelOpenRouter(detection, activeQuestionHint, err, multimodalImageDataUrl)
             }
         }
 
         // Primary في فترة التبريد -> حل مباشر عبر الموديلين الاحتياطيين بالتوازي
         val cooldownErr = _status.value.lastPrimaryError ?: AiProviderError.QuotaExceeded("cooldown")
-        return solveWithParallelOpenRouter(detection, activeQuestionHint, cooldownErr)
+        return solveWithParallelOpenRouter(detection, activeQuestionHint, cooldownErr, multimodalImageDataUrl)
     }
 
     private suspend fun solveWithParallelOpenRouter(
         detection: QuestionDetectionResult,
         activeQuestionHint: String?,
-        primaryError: AiProviderError
+        primaryError: AiProviderError,
+        multimodalImageDataUrl: String? = null
     ): ScreenScanResult {
         val startedNs = System.nanoTime()
         val prompt = buildSolvePromptText(detection, activeQuestionHint)
@@ -300,9 +396,11 @@ class AIOrchestrator(
             parallelFallbackManager.executeParallelSolve(
                 detection = detection,
                 promptText = prompt,
-                primaryError = primaryError
+                primaryError = primaryError,
+                multimodalImageDataUrl = multimodalImageDataUrl
             )
         } catch (e: ParallelFallbackFailedException) {
+            recordParallelFailureStatus(e)
             if (directProviders.isNotEmpty()) {
                 Log.w(ORCH_TAG, "OpenRouter fallback failed (${e.message}); trying Secrets-configured direct provider(s)")
                 return solveWithDirectSecretProviders(
@@ -318,6 +416,19 @@ class AIOrchestrator(
 
         val outcome = decisionEngine.decide(detection.questions, execution)
         val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+        val report = execution.executionReport
+        val hLog = report?.hydrogenLog
+        val aLog = report?.astraLog
+        val hStatus = when {
+            execution.hydrogenCandidate != null -> ModelHealthStatus.WORKING
+            hLog != null -> ModelHealthStatus.FAILED
+            else -> ModelHealthStatus.UNKNOWN
+        }
+        val aStatus = when {
+            execution.astraCandidate != null -> ModelHealthStatus.WORKING
+            aLog != null -> ModelHealthStatus.FAILED
+            else -> ModelHealthStatus.UNKNOWN
+        }
 
         return when (outcome) {
             is DecisionOutcome.VerifiedSingleAnswer -> {
@@ -326,16 +437,32 @@ class AIOrchestrator(
                 } else {
                     ProviderKind.OPENROUTER_GPT_ASTRA
                 }
+                val openRouterState = if (execution.hydrogenCandidate != null && execution.astraCandidate != null) {
+                    OpenRouterHealthState.PARALLEL_ACTIVE
+                } else {
+                    OpenRouterHealthState.PARTIAL_SUCCESS
+                }
                 _status.update {
                     it.copy(
                         lastActiveProvider = usedKind,
-                        sessionCostUsd = usageTracker.currentSessionCostUsd()
+                        sessionCostUsd = usageTracker.currentSessionCostUsd(),
+                        openRouterConfigured = canUseOpenRouter,
+                        openRouterHealthState = openRouterState,
+                        hydrogenHealth = hStatus,
+                        hydrogenLastHttpStatus = hLog?.httpStatus,
+                        hydrogenLastErrorCode = hLog?.errorCode,
+                        astraHealth = aStatus,
+                        astraLastHttpStatus = aLog?.httpStatus,
+                        astraLastErrorCode = aLog?.errorCode,
+                        lastParallelReport = report,
+                        lastVerificationError = null,
+                        lastConnectionError = null
                     )
                 }
                 metrics.recordSample(
                     PipelineTimingSample(
                         totalDurationMs = totalMs,
-                        modelUsed = "parallel_openrouter_verified",
+                        modelUsed = report?.formatCompactTimingsLine() ?: "parallel_openrouter_verified",
                         usedFallback = true
                     )
                 )
@@ -351,7 +478,13 @@ class AIOrchestrator(
                     category = detection.primaryCategory,
                     explanation = outcome.explanation,
                     hasUncertainInfo = false,
-                    modelUsed = "parallel_verified",
+                    modelUsed = if (execution.hydrogenCandidate != null && execution.astraCandidate != null) {
+                        "parallel(gemini-4-hydrogen+gpt-6.3-astra)"
+                    } else if (execution.hydrogenCandidate != null) {
+                        OpenRouterProvider.MODEL_OPENROUTER_HYDROGEN
+                    } else {
+                        OpenRouterProvider.MODEL_OPENROUTER_GPT_ASTRA
+                    },
                     escalated = true,
                     verified = true,
                     usedFallback = true,
@@ -361,6 +494,22 @@ class AIOrchestrator(
             }
             is DecisionOutcome.VerificationFailed -> {
                 metrics.recordVerificationFailure()
+                _status.update {
+                    it.copy(
+                        sessionCostUsd = usageTracker.currentSessionCostUsd(),
+                        openRouterConfigured = canUseOpenRouter,
+                        openRouterHealthState = OpenRouterHealthState.VERIFICATION_FAILED,
+                        hydrogenHealth = hStatus,
+                        hydrogenLastHttpStatus = hLog?.httpStatus,
+                        hydrogenLastErrorCode = hLog?.errorCode,
+                        astraHealth = aStatus,
+                        astraLastHttpStatus = aLog?.httpStatus,
+                        astraLastErrorCode = aLog?.errorCode,
+                        lastParallelReport = report,
+                        lastVerificationError = outcome.reason,
+                        lastConnectionError = null
+                    )
+                }
                 ScreenScanResult(
                     hasProgrammingQuestion = true,
                     isKeyboardOpen = detection.isKeyboardOpen,
@@ -379,6 +528,48 @@ class AIOrchestrator(
                     usedFallback = true
                 )
             }
+        }
+    }
+
+    private fun recordParallelFailureStatus(e: ParallelFallbackFailedException) {
+        val hLog = e.executionReport?.hydrogenLog
+        val aLog = e.executionReport?.astraLog
+        val configured = isOpenRouterAvailable()
+        val combinedErrors = listOf(e.hydrogenError, e.astraError)
+        val openRouterState = when {
+            !configured || combinedErrors.any { it is AiProviderError.BackendNotConfigured } ->
+                OpenRouterHealthState.UNCONFIGURED
+            combinedErrors.any { it is AiProviderError.InsufficientCredits } ->
+                OpenRouterHealthState.INSUFFICIENT_CREDITS
+            combinedErrors.any { it is AiProviderError.Unauthorized } ->
+                OpenRouterHealthState.UNAUTHORIZED
+            combinedErrors.any { it is AiProviderError.Forbidden } ->
+                OpenRouterHealthState.FORBIDDEN
+            combinedErrors.any { it is AiProviderError.RateLimited } ->
+                OpenRouterHealthState.RATE_LIMITED
+            combinedErrors.any { it is AiProviderError.NetworkError || it is AiProviderError.Timeout } ->
+                OpenRouterHealthState.CONNECTION_ERROR
+            else -> OpenRouterHealthState.FAILED
+        }
+        val connErr = combinedErrors.firstOrNull {
+            it is AiProviderError.NetworkError || it is AiProviderError.Timeout
+        }?.let { AIErrorClassifier.diagnosticMessageArabic(it) }
+
+        _status.update {
+            it.copy(
+                sessionCostUsd = usageTracker.currentSessionCostUsd(),
+                openRouterConfigured = configured,
+                openRouterHealthState = openRouterState,
+                hydrogenHealth = if (configured) ModelHealthStatus.FAILED else ModelHealthStatus.NOT_CONFIGURED,
+                hydrogenLastHttpStatus = hLog?.httpStatus,
+                hydrogenLastErrorCode = hLog?.errorCode,
+                astraHealth = if (configured) ModelHealthStatus.FAILED else ModelHealthStatus.NOT_CONFIGURED,
+                astraLastHttpStatus = aLog?.httpStatus,
+                astraLastErrorCode = aLog?.errorCode,
+                lastParallelReport = e.executionReport,
+                lastVerificationError = null,
+                lastConnectionError = connErr
+            )
         }
     }
 
@@ -605,6 +796,84 @@ class AIOrchestrator(
         }
     }
 
+    private suspend fun detectQuestionViaZeroCostBackend(screenshot: Bitmap): QuickDetectionResult {
+        val client = backendClient ?: return primaryClient.quickDetect(screenshot)
+        val dataUrl = OpenRouterProvider.bitmapToJpegDataUrl(screenshot, quality = 74)
+        val startedNs = System.nanoTime()
+        val resp = client.solveViaCloud(
+            ProviderCompletionRequest(
+                modelId = "",
+                messages = listOf(
+                    OpenRouterMessage(
+                        role = "system",
+                        content = "أعد JSON فقط يحتوي الحقول: hasProgrammingQuestion (boolean), hasQuestionPrompt (boolean), hasAnswerAreaOrChoices (boolean), isChatOrMessagingOrFeed (boolean), isKeyboardOpen (boolean), questionId (string)."
+                    ),
+                    OpenRouterMessage(
+                        role = "user",
+                        content = "هل يوجد سؤال برمجة أو سؤال تدريبي أو تمرين تعليمي على هذه الشاشة؟ أعد JSON فقط."
+                    )
+                ),
+                maxTokens = 512,
+                temperature = 0.0,
+                requiresImage = true,
+                multimodalImageDataUrl = dataUrl,
+                taskCategory = CapabilityCategory.IMAGE_UNDERSTANDING
+            ),
+            timeoutMs = 12_000L
+        )
+        resp.quotaSnapshot?.let { snap -> _status.update { it.copy(quotaSnapshot = snap) } }
+        if (!resp.ok) {
+            return primaryClient.quickDetect(screenshot)
+        }
+        val ms = (System.nanoTime() - startedNs) / 1_000_000L
+        return parseQuickFn(resp.content).copy(
+            quickDetectDurationMs = ms,
+            modelUsed = resp.modelId
+        )
+    }
+
+    private suspend fun readQuestionsViaZeroCostBackend(
+        screenshot: Bitmap,
+        knownQuestionId: String
+    ): QuestionDetectionResult {
+        val client = backendClient ?: return primaryClient.readQuestions(screenshot, knownQuestionId)
+        val dataUrl = OpenRouterProvider.bitmapToJpegDataUrl(screenshot, quality = 82)
+        val startedNs = System.nanoTime()
+        val resp = client.solveViaCloud(
+            ProviderCompletionRequest(
+                modelId = "",
+                messages = listOf(
+                    OpenRouterMessage(
+                        role = "system",
+                        content = "استخرج السؤال البرمجي/التعليمي كاملاً مع جميع المكوّنات الظاهرة (لا تحل السؤال): نص السؤال، الأكواد، الصور/المخططات، الجداول، المدخلات والمخرجات، القيود، الأمثلة، اللغة المطلوبة، واكتشف هل المعلومات مكتملة أم ناقصة. " +
+                            "أعد JSON فقط بالبنية: hasProgrammingQuestion, isKeyboardOpen, questionId, primaryCategory, needsBetterCapture, questions: [{number, questionText, isManualInput, category, hasDiagramOrTable, isMultiStep, title, problemStatement, inputFormat, outputFormat, constraints, examples, expectedBehavior, requiredLanguage, codeBlocks, tables, diagramsSummary, isComplete, missingInformation}]."
+                    ),
+                    OpenRouterMessage(
+                        role = "user",
+                        content = "استخرج البنية الكاملة لكل سؤال برمجة/تعليم ظاهر على الشاشة بصيغة JSON فقط."
+                    )
+                ),
+                maxTokens = 1536,
+                temperature = 0.0,
+                requiresImage = true,
+                multimodalImageDataUrl = dataUrl,
+                taskCategory = CapabilityCategory.OCR_AND_VISION
+            ),
+            timeoutMs = 15_000L
+        )
+        resp.quotaSnapshot?.let { snap -> _status.update { it.copy(quotaSnapshot = snap) } }
+        if (!resp.ok) {
+            return primaryClient.readQuestions(screenshot, knownQuestionId)
+        }
+        val ms = (System.nanoTime() - startedNs) / 1_000_000L
+        val parsed = parseDetectFn(resp.content)
+        return parsed.copy(
+            questionId = knownQuestionId.ifBlank { parsed.questionId },
+            detectDurationMs = ms,
+            modelUsed = resp.modelId
+        )
+    }
+
     private suspend fun detectQuestionViaOpenRouter(
         screenshot: Bitmap,
         primaryError: AiProviderError
@@ -642,9 +911,12 @@ class AIOrchestrator(
                 ).also {
                     val ms = (System.nanoTime() - startedNs) / 1_000_000L
                     usageTracker.recordCall(ProviderKind.OPENROUTER_HYDROGEN, success = true, latencyMs = ms, usage = it.usage)
+                    recordSingleHydrogenStatus(success = true, httpStatus = it.httpStatus, error = null)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                val err = AIErrorClassifier.classify(e)
+                recordSingleHydrogenStatus(success = false, httpStatus = (e as? OpenRouterHttpException)?.statusCode, error = err)
                 val direct = directProviders.firstOrNull() ?: throw e
                 directFallbackTransport.chatCompletion(
                     descriptor = direct,
@@ -718,7 +990,7 @@ class AIOrchestrator(
                         model = OpenRouterProvider.MODEL_OPENROUTER_HYDROGEN,
                         messages = messages,
                         stream = false,
-                        maxTokens = 2048,
+                        maxTokens = 1536,
                         temperature = 0.0
                     ),
                     multimodalImageDataUrl = dataUrl,
@@ -726,9 +998,12 @@ class AIOrchestrator(
                 ).also {
                     val ms = (System.nanoTime() - startedNs) / 1_000_000L
                     usageTracker.recordCall(ProviderKind.OPENROUTER_HYDROGEN, success = true, latencyMs = ms, usage = it.usage)
+                    recordSingleHydrogenStatus(success = true, httpStatus = it.httpStatus, error = null)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                val err = AIErrorClassifier.classify(e)
+                recordSingleHydrogenStatus(success = false, httpStatus = (e as? OpenRouterHttpException)?.statusCode, error = err)
                 val direct = directProviders.firstOrNull() ?: throw e
                 directFallbackTransport.chatCompletion(
                     descriptor = direct,
@@ -736,7 +1011,7 @@ class AIOrchestrator(
                         model = direct.visionModel,
                         messages = messages,
                         stream = false,
-                        maxTokens = 2048,
+                        maxTokens = 1536,
                         temperature = 0.0
                     ),
                     multimodalImageDataUrl = dataUrl,
@@ -754,7 +1029,7 @@ class AIOrchestrator(
                     model = direct.visionModel,
                     messages = messages,
                     stream = false,
-                    maxTokens = 2048,
+                    maxTokens = 1536,
                     temperature = 0.0
                 ),
                 multimodalImageDataUrl = dataUrl,
@@ -773,8 +1048,339 @@ class AIOrchestrator(
         )
     }
 
+    private fun recordSingleHydrogenStatus(
+        success: Boolean,
+        httpStatus: Int?,
+        error: AiProviderError?
+    ) {
+        val configured = isOpenRouterAvailable()
+        val orState = when {
+            !configured || error is AiProviderError.BackendNotConfigured -> OpenRouterHealthState.UNCONFIGURED
+            success -> OpenRouterHealthState.PARTIAL_SUCCESS
+            error is AiProviderError.InsufficientCredits -> OpenRouterHealthState.INSUFFICIENT_CREDITS
+            error is AiProviderError.Unauthorized -> OpenRouterHealthState.UNAUTHORIZED
+            error is AiProviderError.Forbidden -> OpenRouterHealthState.FORBIDDEN
+            error is AiProviderError.RateLimited -> OpenRouterHealthState.RATE_LIMITED
+            error is AiProviderError.NetworkError || error is AiProviderError.Timeout -> OpenRouterHealthState.CONNECTION_ERROR
+            else -> OpenRouterHealthState.FAILED
+        }
+        _status.update {
+            it.copy(
+                openRouterConfigured = configured,
+                openRouterHealthState = orState,
+                hydrogenHealth = if (success) ModelHealthStatus.WORKING else ModelHealthStatus.FAILED,
+                hydrogenLastHttpStatus = httpStatus ?: if (success) 200 else null,
+                hydrogenLastErrorCode = if (success) null else error?.let { err -> err::class.simpleName },
+                lastConnectionError = if (error is AiProviderError.NetworkError || error is AiProviderError.Timeout) {
+                    AIErrorClassifier.diagnosticMessageArabic(error)
+                } else {
+                    null
+                }
+            )
+        }
+    }
+
     private fun isOpenRouterAvailable(): Boolean {
         return (openRouterTransport as? OpenRouterProvider)?.isConfigured() ?: true
+    }
+
+    private suspend fun solveZeroCostSmartSingle(
+        detection: QuestionDetectionResult,
+        activeQuestionHint: String?,
+        multimodalImageDataUrl: String?
+    ): ScreenScanResult {
+        val startedNs = System.nanoTime()
+        val mode = _status.value.operationMode
+        val prompt = buildSolvePromptText(detection, activeQuestionHint)
+        val taskReq = inferTaskRequirements(detection, prompt, multimodalImageDataUrl)
+
+        if (mode == AiOperationMode.OFFLINE_ONLY) {
+            return solveViaOfflineProvider(detection, prompt, startedNs, reason = "وضع الذكاء المحلي مفعّل")
+        }
+
+        // 1) Backend-enforced Zero-Cost Cloud Routing (preferred public multi-user path)
+        if (backendClient != null && backendClient.isConfigured()) {
+            val cloudResp = backendClient.solveViaCloud(
+                ProviderCompletionRequest(
+                    modelId = "",
+                    messages = listOf(
+                        OpenRouterMessage(
+                            "system",
+                            "أنت محرك حل برمجي وتعليمي فائق الدقة لتطبيق Siprex.\n" +
+                                "تحقق من كل خطوة برمجية/رياضية في traceCheck قبل اعتماد answers.\n" +
+                                "أعد JSON فقط بالبنية: traceCheck, explanation, approachIdea, briefExplanation, timeComplexity, spaceComplexity, language, hasUncertainInfo, userAnswerCheck, detectedUserInput, isCurrentQuestionAnswered, answers: [{number, shortAnswer, isManualInput, copyValue}]." +
+                                WebFundamentalsKnowledge.SYSTEM_RULES
+                        ),
+                        OpenRouterMessage("user", prompt)
+                    ),
+                    maxTokens = 1536,
+                    temperature = 0.1,
+                    requiresImage = taskReq.requiresImage,
+                    multimodalImageDataUrl = multimodalImageDataUrl,
+                    taskCategory = taskReq.category
+                )
+            )
+            cloudResp.quotaSnapshot?.let { snap ->
+                _status.update { it.copy(quotaSnapshot = snap) }
+            }
+            if (cloudResp.ok) {
+                val parsed = parseSolveFn(cloudResp.content, detection.questionId)
+                val (report, codeReport) = validator.verifyProgrammingCandidate(detection.questions, parsed)
+                if (parsed.answers.isNotEmpty() && report.isValid) {
+                    val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(cloudResp.latencyMs)
+                    val kind = when (cloudResp.providerId) {
+                        "gemini" -> ProviderKind.GEMINI_DEVELOPER_FREE
+                        "openrouter" -> ProviderKind.OPENROUTER_DYNAMIC_FREE
+                        else -> ProviderKind.FUTURE_FREE_PROVIDER
+                    }
+                    _status.update {
+                        it.copy(
+                            lastActiveProvider = kind,
+                            activeProviderId = cloudResp.providerId,
+                            activeModelId = cloudResp.modelId,
+                            cloudAvailable = true,
+                            sessionCostUsd = 0.0,
+                            lastConnectionError = null,
+                            lastVerificationError = null,
+                            lastExecutionDisclosure = cloudResp.executionDisclosure
+                        )
+                    }
+                    metrics.recordSample(
+                        PipelineTimingSample(
+                            totalDurationMs = elapsedMs,
+                            modelUsed = "${cloudResp.providerId}:${cloudResp.modelId}",
+                            usedFallback = cloudResp.routingMode.contains("RETRY")
+                        )
+                    )
+                    return parsed.copy(
+                        analysisDurationMs = elapsedMs,
+                        category = detection.primaryCategory,
+                        modelUsed = cloudResp.modelId,
+                        verified = true,
+                        usedFallback = cloudResp.routingMode.contains("RETRY"),
+                        formattedSolution = parsed.formattedSolution?.copy(
+                            verificationReport = codeReport ?: parsed.formattedSolution.verificationReport
+                        ),
+                        verificationReport = codeReport ?: parsed.verificationReport
+                    )
+                }
+            } else {
+                val err = cloudResp.error ?: AiProviderError.UnknownError("Cloud zero-cost route unavailable")
+                _status.update {
+                    it.copy(
+                        lastPrimaryError = err,
+                        lastConnectionError = AIErrorClassifier.diagnosticMessageArabic(err)
+                    )
+                }
+                if (mode == AiOperationMode.CLOUD_FREE_ONLY) {
+                    throw OpenRouterHttpException(
+                        statusCode = if (err is AiProviderError.QuotaExceeded) 429 else 503,
+                        errorCode = err::class.simpleName ?: "CLOUD_UNAVAILABLE",
+                        message = AIErrorClassifier.diagnosticMessageArabic(err)
+                    )
+                }
+            }
+        }
+
+        // 2) Direct injected SiprexAIProvider candidates (single best model + at most 1 alternative free fallback)
+        if (!zeroCostProviders.isNullOrEmpty()) {
+            val singleAttemptResult = solveUsingInjectedFreeProviders(detection, prompt, taskReq, startedNs)
+            if (singleAttemptResult != null) return singleAttemptResult
+            if (mode == AiOperationMode.CLOUD_FREE_ONLY) {
+                throw OpenRouterHttpException(503, null, "NO_ELIGIBLE_FREE_MODEL", "No eligible verified-free cloud provider available")
+            }
+        }
+
+        // 3) Fallback to primaryClient (Firebase AI Logic) only if backend isn't configured and cloud providers weren't exhausted
+        if (backendClient == null || !backendClient.isConfigured()) {
+            try {
+                val primaryResult = primaryClient.solveQuestions(detection, activeQuestionHint)
+                val (primaryReport, codeReport) = validator.verifyProgrammingCandidate(detection.questions, primaryResult)
+                if (primaryResult.answers.isNotEmpty() && primaryReport.isValid) {
+                    markPrimarySucceeded(false)
+                    return primaryResult.copy(
+                        verified = true,
+                        formattedSolution = primaryResult.formattedSolution?.copy(
+                            verificationReport = codeReport ?: primaryResult.formattedSolution.verificationReport
+                        ),
+                        verificationReport = codeReport ?: primaryResult.verificationReport
+                    )
+                }
+            } catch (e: CancellationException) {
+                if (e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                val err = AIErrorClassifier.classify(e)
+                _status.update { it.copy(lastPrimaryError = err, lastConnectionError = AIErrorClassifier.diagnosticMessageArabic(err)) }
+                if (mode == AiOperationMode.CLOUD_FREE_ONLY) throw e
+            } catch (e: Exception) {
+                val err = AIErrorClassifier.classify(e)
+                _status.update { it.copy(lastPrimaryError = err, lastConnectionError = AIErrorClassifier.diagnosticMessageArabic(err)) }
+                if (mode == AiOperationMode.CLOUD_FREE_ONLY) throw e
+            }
+        }
+
+        // 4) Auto fallback to Local Offline Programming AI (never paid fallback!)
+        return solveViaOfflineProvider(
+            detection = detection,
+            prompt = prompt,
+            startedNs = startedNs,
+            reason = "تعذر الاتصال بالسحابة المجانية أو استُنفدت الحصة — تم التحويل إلى الذكاء المحلي"
+        )
+    }
+
+    private suspend fun solveUsingInjectedFreeProviders(
+        detection: QuestionDetectionResult,
+        prompt: String,
+        taskReq: TaskRequirements,
+        startedNs: Long
+    ): ScreenScanResult? {
+        val eligible = mutableListOf<Triple<SiprexAIProvider, ModelMetadata, Int>>()
+        for (provider in zeroCostProviders.orEmpty()) {
+            val status = runCatching { provider.getProviderStatus() }.getOrNull()
+            if (status != null && (!status.enabled || !status.configured)) continue
+            val models = runCatching { provider.getAvailableModels(false) }.getOrDefault(emptyList())
+            for (model in models) {
+                if (!model.priceVerifiedZero) continue
+                val pricing = runCatching { provider.getModelPricing(model.id) }.getOrNull()
+                if (pricing != null && !pricing.strictlyZero()) continue
+                val check = provider.validateFreeEligibility(model, taskReq)
+                if (!check.eligible) continue
+                val score = scoreLocalCandidate(model, taskReq)
+                eligible.add(Triple(provider, model, score))
+            }
+        }
+        val ranked = eligible.sortedByDescending { it.third }
+        val primary = ranked.firstOrNull() ?: return null
+        val alternative = ranked.firstOrNull { it.first.providerId != primary.first.providerId }
+            ?: ranked.firstOrNull { it.second.id != primary.second.id }
+
+        val attempts = listOfNotNull(primary, alternative).take(2)
+        for ((index, candidate) in attempts.withIndex()) {
+            val (provider, model, _) = candidate
+            val resp = provider.generateResponse(
+                ProviderCompletionRequest(
+                    modelId = model.id,
+                    messages = listOf(OpenRouterMessage("user", prompt)),
+                    maxTokens = 1536,
+                    temperature = 0.1,
+                    requiresImage = taskReq.requiresImage,
+                    taskCategory = taskReq.category
+                )
+            )
+            if (!resp.ok || !resp.priceVerifiedZero) continue
+            val parsed = parseSolveFn(resp.content, detection.questionId)
+            val (report, codeReport) = validator.verifyProgrammingCandidate(detection.questions, parsed)
+            if (parsed.answers.isNotEmpty() && report.isValid) {
+                val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                _status.update {
+                    it.copy(
+                        activeProviderId = provider.providerId,
+                        activeModelId = model.id,
+                        activeModelCapabilities = model.capabilities,
+                        cloudAvailable = true,
+                        sessionCostUsd = 0.0,
+                        lastActiveProvider = when (provider.providerId) {
+                            "gemini" -> ProviderKind.GEMINI_DEVELOPER_FREE
+                            "openrouter" -> ProviderKind.OPENROUTER_DYNAMIC_FREE
+                            else -> ProviderKind.FUTURE_FREE_PROVIDER
+                        },
+                        lastExecutionDisclosure = resp.executionDisclosure
+                    )
+                }
+                return parsed.copy(
+                    analysisDurationMs = elapsedMs,
+                    modelUsed = model.id,
+                    verified = true,
+                    usedFallback = index > 0,
+                    formattedSolution = parsed.formattedSolution?.copy(
+                        verificationReport = codeReport ?: parsed.formattedSolution.verificationReport
+                    ),
+                    verificationReport = codeReport ?: parsed.verificationReport
+                )
+            }
+        }
+        return null
+    }
+
+    private suspend fun solveViaOfflineProvider(
+        detection: QuestionDetectionResult,
+        prompt: String,
+        startedNs: Long,
+        reason: String
+    ): ScreenScanResult {
+        val local = offlineProvider
+            ?: throw OpenRouterHttpException(503, null, "OFFLINE_UNAVAILABLE", "المحرك المحلي غير متاح")
+        val models = runCatching { local.getAvailableModels(false) }.getOrDefault(emptyList())
+        val selected = models.firstOrNull { it.available } ?: models.firstOrNull()
+        val resp = local.generateResponse(
+            ProviderCompletionRequest(
+                modelId = selected?.id ?: "qwen2.5-coder-1.5b-instruct-q4_k_m",
+                messages = listOf(OpenRouterMessage("user", prompt)),
+                maxTokens = 768,
+                temperature = 0.1,
+                requiresImage = false,
+                taskCategory = CapabilityCategory.CODING
+            )
+        )
+        val offlineStatus = runCatching { local.getProviderStatus() }.getOrNull()
+        _status.update {
+            it.copy(
+                lastActiveProvider = ProviderKind.LOCAL_OFFLINE,
+                activeProviderId = local.providerId,
+                activeModelId = resp.modelId,
+                offlineAvailable = offlineStatus?.healthy == true || offlineStatus?.configured == true,
+                offlineStatusSummary = offlineStatus?.statusMessage ?: reason,
+                lastExecutionDisclosure = resp.executionDisclosure,
+                sessionCostUsd = 0.0
+            )
+        }
+        if (!resp.ok) {
+            throw OpenRouterHttpException(
+                statusCode = 503,
+                errorCode = "OFFLINE_MODEL_NOT_READY",
+                message = resp.error?.let { AIErrorClassifier.diagnosticMessageArabic(it) } ?: resp.error?.detail ?: reason
+            )
+        }
+        val parsed = parseSolveFn(resp.content, detection.questionId)
+        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+        return parsed.copy(
+            analysisDurationMs = elapsedMs,
+            modelUsed = "offline:${resp.modelId}",
+            verified = parsed.answers.isNotEmpty() && !parsed.hasUncertainInfo,
+            usedFallback = true
+        )
+    }
+
+    private fun inferTaskRequirements(
+        detection: QuestionDetectionResult,
+        prompt: String,
+        multimodalImageDataUrl: String?
+    ): TaskRequirements {
+        val requiresImage = !multimodalImageDataUrl.isNullOrBlank() ||
+            detection.questions.any { it.hasDiagramOrTable }
+        val category = when {
+            requiresImage -> CapabilityCategory.IMAGE_UNDERSTANDING
+            detection.primaryCategory == QuestionCategory.CODE_DEBUGGING -> CapabilityCategory.CODE_DEBUGGING
+            detection.primaryCategory == QuestionCategory.MATHEMATICS ||
+                detection.primaryCategory == QuestionCategory.ALGEBRA_GEOMETRY -> CapabilityCategory.MATHEMATICS
+            detection.primaryCategory == QuestionCategory.PROGRAMMING -> CapabilityCategory.CODING
+            else -> CapabilityCategory.CODING
+        }
+        return TaskRequirements(
+            category = category,
+            requiresImage = requiresImage,
+            requiresStructuredOutput = true,
+            minContextTokens = if (prompt.length > 10_000) 16_384 else 4_096
+        )
+    }
+
+    private fun scoreLocalCandidate(model: ModelMetadata, task: TaskRequirements): Int {
+        var score = 0
+        if (task.category in model.capabilities) score += 45
+        if (CapabilityCategory.CODING in model.capabilities) score += 20
+        if (task.requiresStructuredOutput && model.supportsStructuredOutputs) score += 15
+        if (model.providerId == "gemini") score += 10
+        if (model.id.contains("coder", ignoreCase = true)) score += 20
+        return score
     }
 
     private fun AiProviderError.toThrowable(): Throwable {

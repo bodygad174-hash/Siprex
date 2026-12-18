@@ -145,8 +145,20 @@ class GeminiTrainingAssistant(
     internal val answerValidator: AnswerValidator = AnswerValidator(),
     internal val codeVerifier: CodeSolutionVerifier = CodeSolutionVerifier(),
     internal val questionAssembler: MultiFrameQuestionAssembler = MultiFrameQuestionAssembler(),
-    internal val ocrFallbackExtractor: OcrTextExtractor? = null
+    internal val ocrFallbackExtractor: OcrTextExtractor? = null,
+    private val context: android.content.Context? = null
 ) {
+    internal val backendClient: SiprexBackendClient? by lazy {
+        SiprexBackendClient(context = context)
+    }
+    internal val offlineProvider: com.example.offline.LocalOfflineProgrammingProvider? by lazy {
+        context?.let {
+            com.example.offline.LocalOfflineProgrammingProvider(
+                context = it,
+                downloadManager = com.example.offline.OfflineModelDownloadManager(it)
+            )
+        }
+    }
 
     // ---------- المرحلة 1: Quick Detect صارم (يرفض المحادثات والكود المعزول) ----------
     private val quickDetectSchema = Schema.obj(
@@ -406,6 +418,17 @@ class GeminiTrainingAssistant(
     private val advancedSolveModel by lazy { createSolveModel(advancedSolveDecision.primary) }
 
     internal val orchestrator: AIOrchestrator by lazy {
+        val bc = backendClient
+        val initialMode = context?.let {
+            AiOperationMode.fromKey(com.example.service.SessionPreferences.loadAiOperationModeKey(it))
+        } ?: AiOperationMode.AUTO_CLOUD_THEN_OFFLINE
+        val zeroCostList: List<SiprexAIProvider>? = bc?.let {
+            listOf(
+                GeminiFreeProviderAdapter(it),
+                OpenRouterDynamicFreeProviderAdapter(it),
+                FutureFreeProviderAdapter()
+            )
+        }
         AIOrchestrator(
             primaryClient = object : PrimaryVisionAndSolveClient {
                 override suspend fun quickDetect(screenshot: Bitmap): QuickDetectionResult =
@@ -425,7 +448,11 @@ class GeminiTrainingAssistant(
             parseSolveFn = ::parseScreenScanResponse,
             metrics = metrics,
             usageTracker = usageTracker,
-            validator = answerValidator
+            validator = answerValidator,
+            zeroCostProviders = zeroCostList,
+            offlineProvider = offlineProvider,
+            backendClient = bc,
+            initialOperationMode = initialMode
         )
     }
 
@@ -706,7 +733,8 @@ class GeminiTrainingAssistant(
      */
     suspend fun solveExtractedQuestions(
         detection: QuestionDetectionResult,
-        activeQuestionHint: String? = null
+        activeQuestionHint: String? = null,
+        multimodalImageDataUrl: String? = null
     ): ScreenScanResult {
         if (activeQuestionHint.isNullOrBlank() && detection.questionId.startsWith("cf_")) {
             questionSessionManager.getCachedSolution(detection.questionId)?.let { cached ->
@@ -714,7 +742,7 @@ class GeminiTrainingAssistant(
                 return cached
             }
         }
-        val solved = orchestrator.solveQuestions(detection, activeQuestionHint)
+        val solved = orchestrator.solveQuestions(detection, activeQuestionHint, multimodalImageDataUrl)
         if (activeQuestionHint.isNullOrBlank() &&
             solved.answers.isNotEmpty() &&
             !solved.hasUncertainInfo &&

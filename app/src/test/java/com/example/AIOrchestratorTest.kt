@@ -553,57 +553,50 @@ class AIOrchestratorTest {
         assertTrue(events.any { it == "ready:cf_2_new:NEW_FRESH" })
     }
 
-    // 16. التحقق الأمني: حقول BuildConfig مطابقة للـ Secrets المطلوبة بدون Zhipu أو مفاتيح مكشوفة
+    // 16. التحقق الأمني: BuildConfig يحتوي فقط OPENROUTER_PROXY_URL ولا يخزّن أي مفتاح OpenRouter أو OpenAI أو Zhipu داخل APK
     @Test
-    fun `16 security check verifies BuildConfig contains exact requested fields`() {
+    fun `16 security check verifies BuildConfig never embeds OpenRouter or OpenAI API keys`() {
         val buildConfigFields = BuildConfig::class.java.declaredFields.map { it.name }
         assertFalse(buildConfigFields.any { it.contains("ZHIPU", ignoreCase = true) })
+        assertFalse(buildConfigFields.any { it.contains("OPENROUTER_API_KEY", ignoreCase = true) })
+        assertFalse(buildConfigFields.any { it.contains("OPENROUTER_GEMINI_HYDROGEN_API_KEY", ignoreCase = true) })
+        assertFalse(buildConfigFields.any { it.contains("OPENAI_API_KEY", ignoreCase = true) })
         assertTrue(buildConfigFields.any { it == "OPENROUTER_PROXY_URL" })
-        assertTrue(buildConfigFields.any { it == "OPENAI_API_KEY" })
-        assertTrue(buildConfigFields.any { it == "OPENROUTER_GEMINI_HYDROGEN_API_KEY" })
     }
 
-    // 17. اكتشاف مفاتيح OpenRouter من Secrets وتجاهل القيم الوهمية وإنتاج ملخص آمن للواجهة
+    // 17. التحقق من أن OpenRouterProvider و SecretProvidersRegistry يعتمدان على Proxy الآمن فقط مع إخفاء الأسرار في السجلات
     @Test
-    fun `17 SecretProvidersRegistry and OpenRouterProvider resolve Secrets keys cleanly without exposing secrets`() {
+    fun `17 SecretProvidersRegistry and OpenRouterProvider use secure proxy URL only and redact leaked secret patterns`() {
         assertTrue(com.example.ai.SecretProvidersRegistry.discoverConfiguredDirectProviders().isEmpty())
         assertFalse(com.example.ai.SecretProvidersRegistry.isRealSecretValue("YOUR_OPENROUTER_GPT_ASTRA_KEY"))
 
-        val provider = OpenRouterProvider(
-            proxyUrlProvider = { "" },
-            hydrogenApiKeyProvider = { "sk-or-v1-hydrogenSecret999" },
-            astraApiKeyProvider = { "sk-or-v1-astraSecret888" }
-        )
-        assertTrue(provider.isConfigured())
-        assertEquals(
-            com.example.ai.SecretProvidersRegistry.URL_OPENROUTER_CHAT to "sk-or-v1-hydrogenSecret999",
-            provider.resolveEndpointAndKey(OpenRouterProvider.MODEL_OPENROUTER_HYDROGEN)
-        )
-        assertEquals(
-            com.example.ai.SecretProvidersRegistry.URL_OPENROUTER_CHAT to "sk-or-v1-astraSecret888",
-            provider.resolveEndpointAndKey(OpenRouterProvider.MODEL_OPENROUTER_GPT_ASTRA)
-        )
+        val unconfigured = OpenRouterProvider(proxyUrlProvider = { "" })
+        assertFalse(unconfigured.isConfigured())
+
+        val configured = OpenRouterProvider(proxyUrlProvider = { "https://example.run.app/api/v1/chat/completions" })
+        assertTrue(configured.isConfigured())
+        assertEquals("https://example.run.app/api/v1/credits", configured.resolveCreditsStatusUrl())
+
+        val redacted = OpenRouterProvider.redactSecrets("Auth failed for Bearer sk-or-v1-secret123456")
+        assertFalse(redacted.contains("sk-or-"))
+        assertTrue(redacted.contains("[REDACTED]"))
 
         val summary = com.example.ai.SecretProvidersRegistry.describeActiveProvidersSummaryArabic(
-            openRouterProxyUrl = "",
-            hydrogenApiKey = "sk-or-v1-hydrogenSecret999",
-            openAiApiKey = "sk-or-v1-astraSecret888"
+            openRouterProxyUrl = "https://example.run.app/api/v1/chat/completions"
         )
-        assertTrue(summary.contains("Gemini 4 Hydrogen"))
-        assertTrue(summary.contains("GPT-6.3 Astra"))
-        assertFalse(summary.contains("Secret999"))
-        assertFalse(summary.contains("Secret888"))
+        assertTrue(summary.contains("Gemini الأساسي"))
+        assertTrue(summary.contains("OpenRouter"))
     }
 
-    // 18. عندما يضاف مفتاح OpenAI مباشر (ليس sk-or-) ويغيب OpenRouter، يعمل كاحتياطي تلقائي عند فشل Gemini
+    // 18. عندما يمرّر مزوّد مخصص للاختبار ويغيب OpenRouter Proxy يعمل كاحتياطي تلقائي عند فشل Gemini
     @Test
-    fun `18 orchestrator routes failover to direct OpenAI provider when OpenRouter is unset`() = runBlocking {
+    fun `18 orchestrator routes failover to injected direct provider when OpenRouter proxy is unset`() = runBlocking {
         val fakeDescriptor = com.example.ai.DirectProviderDescriptor(
             id = "openai_direct",
             displayNameArabic = "OpenAI",
             providerKind = ProviderKind.OPENAI_DIRECT,
             baseUrl = com.example.ai.SecretProvidersRegistry.URL_OPENAI_CHAT,
-            apiKey = "sk-proj-fakeDirectOpenAiKey",
+            apiKey = "test-injected-key",
             visionModel = "gpt-4o-mini",
             textModel = "gpt-4o-mini"
         )
@@ -615,11 +608,7 @@ class AIOrchestratorTest {
                     throw OpenRouterHttpException(429, null, "QUOTA_EXCEEDED", "Quota exhausted")
                 }
             },
-            openRouterTransport = OpenRouterProvider(
-                proxyUrlProvider = { "" },
-                hydrogenApiKeyProvider = { "" },
-                astraApiKeyProvider = { "" }
-            ),
+            openRouterTransport = OpenRouterProvider(proxyUrlProvider = { "" }),
             parseQuickFn = assistant::parseQuickDetectionResponse,
             parseDetectFn = assistant::parseDetectionResponse,
             parseSolveFn = assistant::parseScreenScanResponse,

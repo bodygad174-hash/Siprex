@@ -110,7 +110,9 @@ class FloatingBubbleService : Service() {
     private var lastFrameCapturedAtMs: Long = 0L
     private val frameLock = Any()
 
-    private val geminiSolver = GeminiTrainingAssistant()
+    private val geminiSolver: GeminiTrainingAssistant by lazy {
+        GeminiTrainingAssistant(context = applicationContext)
+    }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var lastQuestionFingerprint: String = ""
@@ -167,11 +169,21 @@ class FloatingBubbleService : Service() {
         }
         isServiceInitialized = true
         observeBubbleState()
+        observeOrchestratorStatus()
         BubbleStateBus.setServiceRunning(true)
         SessionPreferences.loadActiveSessionEndsAtMillis(this)?.let { endsAt ->
             scheduleSessionExpiryWatcher(endsAt)
         }
         startScreenWatchingIfPermitted()
+    }
+
+    private fun observeOrchestratorStatus() {
+        BubbleStateBus.updateAiOrchestratorStatus(geminiSolver.orchestrator.status.value)
+        serviceScope.launch {
+            geminiSolver.orchestrator.status.collect { status ->
+                BubbleStateBus.updateAiOrchestratorStatus(status)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -901,9 +913,17 @@ class FloatingBubbleService : Service() {
                                         if (stateDecision is QuestionStateDecision.SkipDuplicateOrCompleted && stateDecision.cachedResult != null) {
                                             stateDecision.cachedResult
                                         } else {
+                                            val needsImage = detection.questions.any { it.hasDiagramOrTable } ||
+                                                detection.primaryCategory == com.example.ai.QuestionCategory.DIAGRAM_IMAGE
+                                            val imageDataUrl = if (needsImage && !readBitmapCopy.isRecycled) {
+                                                com.example.ai.OpenRouterProvider.bitmapToJpegDataUrl(readBitmapCopy, quality = 76)
+                                            } else {
+                                                null
+                                            }
                                             geminiSolver.solveExtractedQuestions(
                                                 detection = detection,
-                                                activeQuestionHint = activeHint
+                                                activeQuestionHint = activeHint,
+                                                multimodalImageDataUrl = imageDataUrl
                                             )
                                         }
                                     },
@@ -947,7 +967,11 @@ class FloatingBubbleService : Service() {
                                         val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
                                         val readMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
                                         val totalMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
-                                        val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms read=${readMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms model=${result.modelUsed} esc=${result.escalated} | ${geminiSolver.metrics.formatCompactSummary()}"
+                                        val parallelTag = geminiSolver.orchestrator.status.value.lastParallelReport
+                                            ?.takeIf { result.usedFallback }
+                                            ?.let { " | ${it.formatCompactTimingsLine()}" }
+                                            .orEmpty()
+                                        val timingText = "capture=${captureAgeMs}ms detect=${detectMs}ms read=${readMs}ms solve=${solveMs}ms display=${displayMs}ms total=${totalMs}ms model=${result.modelUsed} esc=${result.escalated}$parallelTag | ${geminiSolver.metrics.formatCompactSummary()}"
                                         BubbleStateBus.setStageTimings(timingText)
                                         Log.d(TAG, "Pipeline timings: $timingText")
                                     },
@@ -994,11 +1018,35 @@ class FloatingBubbleService : Service() {
                                 throw e
                             } catch (e: Exception) {
                                 if (generation != pipelineGeneration) return@launch
-                                val providerError = com.example.ai.AIErrorClassifier.classifyBlocking(e)
+                                val parallelFail = e as? com.example.ai.ParallelFallbackFailedException
+                                val providerError = if (parallelFail != null) {
+                                    listOf(parallelFail.hydrogenError, parallelFail.astraError).firstOrNull { err ->
+                                        err is com.example.ai.AiProviderError.InsufficientCredits ||
+                                            err is com.example.ai.AiProviderError.Unauthorized ||
+                                            err is com.example.ai.AiProviderError.Forbidden ||
+                                            err is com.example.ai.AiProviderError.BackendNotConfigured
+                                    } ?: parallelFail.hydrogenError
+                                } else {
+                                    com.example.ai.AIErrorClassifier.classifyBlocking(e)
+                                }
                                 val diagnosticMsg = com.example.ai.AIErrorClassifier.diagnosticMessageArabic(providerError)
-                                val isTransient = geminiSolver.isTransientAiFailure(e) ||
-                                    e is java.io.IOException ||
-                                    e is com.example.ai.ParallelFallbackFailedException
+
+                                parallelFail?.executionReport?.let { report ->
+                                    BubbleStateBus.setStageTimings(report.formatCompactTimingsLine())
+                                } ?: run {
+                                    BubbleStateBus.setStageTimings("error=${providerError::class.simpleName}")
+                                }
+
+                                val isNonRetryableFallback = providerError is com.example.ai.AiProviderError.InsufficientCredits ||
+                                    providerError is com.example.ai.AiProviderError.Unauthorized ||
+                                    providerError is com.example.ai.AiProviderError.Forbidden ||
+                                    providerError is com.example.ai.AiProviderError.BackendNotConfigured
+
+                                val isTransient = !isNonRetryableFallback && (
+                                    geminiSolver.isTransientAiFailure(e) ||
+                                        e is java.io.IOException ||
+                                        parallelFail != null
+                                    )
                                 if (isTransient) {
                                     Log.w(TAG, "Three-stage pipeline transient error: ${e.message}", e)
                                     consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)

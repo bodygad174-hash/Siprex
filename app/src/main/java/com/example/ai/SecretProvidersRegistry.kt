@@ -36,15 +36,12 @@ interface DirectFallbackTransport {
 }
 
 /**
- * سجل آمن يربط المتغيرات المضافة في AI Studio Secrets داخل BuildConfig تلقائياً:
- * - OPENROUTER_GEMINI_HYDROGEN_API_KEY -> OpenRouter (google/gemini-4-hydrogen)
- * - OPENAI_API_KEY -> OpenRouter (openai/gpt-6.3-astra) إذا بدأ بـ sk-or-، أو OpenAI المباشر
- * - OPENROUTER_PROXY_URL -> الخادم الوسيط الآمن لـ OpenRouter
- * لا يُطبع أي مفتاح في السجلات أو الواجهة أبداً.
+ * سجل المزوّدين وحالة الذكاء الاصطناعي الحية في Siprex:
+ * - لا يخزّن أي مفتاح OpenRouter داخل التطبيق أو BuildConfig.
+ * - يتحقق فقط من عنوان الخادم الوسيط الآمن OPENROUTER_PROXY_URL ويترجم حالة التشغيل الحقيقية للواجهة.
  */
 object SecretProvidersRegistry {
     const val URL_OPENAI_CHAT = "https://api.openai.com/v1/chat/completions"
-    const val URL_OPENROUTER_CHAT = "https://openrouter.ai/api/v1/chat/completions"
     const val DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
     internal fun isRealSecretValue(raw: String?): Boolean {
@@ -55,12 +52,9 @@ object SecretProvidersRegistry {
         return true
     }
 
-    internal fun isOpenRouterKey(raw: String?): Boolean {
-        return isRealSecretValue(raw)
-    }
-
     fun isOpenRouterProxyConfigured(proxyUrl: String = BuildConfig.OPENROUTER_PROXY_URL): Boolean {
         val trimmed = proxyUrl.trim()
+        if (trimmed.contains("sk-or-")) return false
         return trimmed.startsWith("https://") ||
             trimmed.startsWith("http://127.0.0.1") ||
             trimmed.startsWith("http://localhost")
@@ -69,30 +63,100 @@ object SecretProvidersRegistry {
     fun discoverConfiguredDirectProviders(): List<DirectProviderDescriptor> = emptyList()
 
     /**
-     * نص آمن للعرض في الواجهة يوضح المزوّدين المفعّلين فقط بدون أي مفاتيح أو أسرار.
+     * ملخص آمن يعتمد على جاهزية الخادم الوسيط والحالة التشغيلية الحقيقية للنماذج بدون إظهار أي مفاتيح.
      */
     fun describeActiveProvidersSummaryArabic(
         openRouterProxyUrl: String = BuildConfig.OPENROUTER_PROXY_URL,
-        hydrogenApiKey: String = BuildConfig.OPENROUTER_GEMINI_HYDROGEN_API_KEY,
-        openAiApiKey: String = BuildConfig.OPENAI_API_KEY
+        orchestratorStatus: OrchestratorStatus? = null
     ): String {
-        val openRouterModels = mutableListOf<String>()
-        if (isOpenRouterProxyConfigured(openRouterProxyUrl)) {
-            openRouterModels.add("Gemini 4 Hydrogen + GPT-6.3 Astra (Proxy)")
-        } else {
-            if (isRealSecretValue(hydrogenApiKey)) {
-                openRouterModels.add("Gemini 4 Hydrogen")
-            }
-            if (isRealSecretValue(openAiApiKey)) {
-                openRouterModels.add("GPT-6.3 Astra")
+        val proxyConfigured = isOpenRouterProxyConfigured(openRouterProxyUrl) ||
+            (orchestratorStatus?.openRouterConfigured == true)
+
+        if (orchestratorStatus == null) {
+            return if (proxyConfigured) {
+                "Gemini الأساسي: يعمل • OpenRouter (Proxy): متاح (مجاني $0 فقط)"
+            } else {
+                "النظام المجاني ($0): أضف عنوان الخادم الخلفي أو نزّل الذكاء المحلي"
             }
         }
 
-        return if (openRouterModels.isEmpty()) {
-            "الذكاء الاصطناعي: Gemini الأساسي (أضف مفاتيح OpenRouter في Secrets للتشغيل الاحتياطي)"
-        } else {
-            "الذكاء الاصطناعي: Gemini الأساسي • OpenRouter مفعّل: ${openRouterModels.joinToString(" + ")}"
+        if (orchestratorStatus.routingMode == RoutingMode.ZERO_COST_SMART_SINGLE &&
+            (orchestratorStatus.quotaSnapshot != null ||
+                orchestratorStatus.activeModelId.isNotBlank() ||
+                orchestratorStatus.offlineStatusSummary.isNotBlank())
+        ) {
+            val cloudText = if (orchestratorStatus.cloudAvailable) {
+                val modelTag = orchestratorStatus.activeModelId.takeIf { it.isNotBlank() } ?: "توجيه ذكي"
+                "السحابة المجانية ($0): متاحة ($modelTag)"
+            } else {
+                "السحابة المجانية: غير متاحة حالياً"
+            }
+            val quotaText = orchestratorStatus.quotaSnapshot?.let { q ->
+                "الحصة اليومية: ${q.usedToday}/${q.maxAllowance} (الطبيعي ${q.normalAllowance})"
+            }.orEmpty()
+            val offlineText = if (orchestratorStatus.offlineAvailable) {
+                "المحلي: جاهز (${orchestratorStatus.offlineStatusSummary.ifBlank { "GGUF" }})"
+            } else {
+                "المحلي: غير منزّل"
+            }
+            return listOf(cloudText, quotaText, offlineText)
+                .filter { it.isNotBlank() }
+                .joinToString(" • ")
         }
+
+        val primaryLabel = when (orchestratorStatus.primaryHealthState) {
+            PrimaryHealthState.HEALTHY -> "Gemini الأساسي: يعمل"
+            PrimaryHealthState.COOLDOWN -> "Gemini الأساسي: تبريد مؤقت"
+            PrimaryHealthState.PROBING -> "Gemini الأساسي: يختبر العودة"
+        }
+
+        val openRouterLabel = when (orchestratorStatus.openRouterHealthState) {
+            OpenRouterHealthState.UNCONFIGURED ->
+                if (proxyConfigured) "OpenRouter: متاح (Proxy)" else "OpenRouter: غير مُعدّ"
+            OpenRouterHealthState.STANDBY -> "OpenRouter: متاح (Proxy)"
+            OpenRouterHealthState.PARALLEL_ACTIVE -> "التشغيل المتوازي: نجح (Hydrogen + Astra)"
+            OpenRouterHealthState.PARTIAL_SUCCESS -> "OpenRouter: نجح جزئياً (أحد الموديلين)"
+            OpenRouterHealthState.INSUFFICIENT_CREDITS -> "OpenRouter: نقص الرصيد (HTTP 402)"
+            OpenRouterHealthState.UNAUTHORIZED -> "OpenRouter: فشل مصادقة المفتاح (401)"
+            OpenRouterHealthState.FORBIDDEN -> "OpenRouter: مرفوض أو بلغ الحد (403)"
+            OpenRouterHealthState.RATE_LIMITED -> "OpenRouter: حد المعدل المؤقت (429)"
+            OpenRouterHealthState.CONNECTION_ERROR -> "OpenRouter: فشل الاتصال بالخادم"
+            OpenRouterHealthState.VERIFICATION_FAILED -> "التحقق: فشل التحقق من صحة الإجابة"
+            OpenRouterHealthState.FAILED -> "OpenRouter: تعذّر التشغيل الاحتياطي"
+        }
+
+        val modelsDetail = buildModelsHealthLabelArabic(orchestratorStatus)
+        return if (modelsDetail.isNotBlank()) {
+            "$primaryLabel • $openRouterLabel\n$modelsDetail"
+        } else {
+            "$primaryLabel • $openRouterLabel"
+        }
+    }
+
+    fun buildModelsHealthLabelArabic(status: OrchestratorStatus): String {
+        if (status.hydrogenHealth == ModelHealthStatus.UNKNOWN &&
+            status.astraHealth == ModelHealthStatus.UNKNOWN
+        ) {
+            return ""
+        }
+        fun fmtModel(name: String, health: ModelHealthStatus, httpCode: Int?): String {
+            return when (health) {
+                ModelHealthStatus.WORKING -> "$name: يعمل"
+                ModelHealthStatus.FAILED -> if (httpCode != null && httpCode > 0) {
+                    "$name: تعذّر ($httpCode)"
+                } else {
+                    "$name: تعذّر"
+                }
+                ModelHealthStatus.NOT_CONFIGURED -> "$name: غير مُعدّ"
+                ModelHealthStatus.UNKNOWN -> "$name: لم يُختبر"
+            }
+        }
+        val hText = fmtModel("Gemini 4 Hydrogen", status.hydrogenHealth, status.hydrogenLastHttpStatus)
+        val aText = fmtModel("GPT-6.3 Astra", status.astraHealth, status.astraLastHttpStatus)
+        val parallelTag = status.lastParallelReport?.let {
+            if (it.parallelExecution) "توازي=مُثبت" else "توازي=غير مُثبت"
+        }.orEmpty()
+        return if (parallelTag.isNotBlank()) "$hText • $aText • $parallelTag" else "$hText • $aText"
     }
 }
 
@@ -163,7 +227,7 @@ class DirectOpenAICompatibleClient(
                     statusCode = res.code,
                     retryAfterMs = retryAfterMs,
                     errorCode = code,
-                    message = "${descriptor.id} HTTP ${res.code} ($code): $msg"
+                    message = "${descriptor.id} HTTP ${res.code} ($code): ${OpenRouterProvider.redactSecrets(msg)}"
                 )
             }
             parseResponse(rawBody, res.code, descriptor.textModel)
@@ -246,7 +310,9 @@ class DirectOpenAICompatibleClient(
         return OpenRouterChatResponse(
             model = json.optString("model", fallbackModel).trim().ifBlank { fallbackModel },
             content = content,
-            usage = usage
+            usage = usage,
+            provider = "openai_direct",
+            httpStatus = httpCode
         )
     }
 

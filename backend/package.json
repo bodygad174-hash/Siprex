@@ -1,15 +1,15 @@
 {
-  "name": "siprex-openrouter-proxy",
-  "version": "1.0.0",
+  "name": "siprex-zero-cost-ai-backend",
+  "version": "2.0.0",
   "private": true,
-  "description": "Secure Firebase Cloud Functions / Cloud Run proxy for Siprex parallel OpenRouter failover",
+  "description": "Cloudflare Workers Free + Zero-Cost Multi-Provider AI Gateway for Siprex",
   "type": "module",
-  "main": "index.js",
+  "main": "src/worker.mjs",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test test/proxy.test.mjs"
+    "test": "node --test test/proxy.test.mjs test/zero_cost_platform.test.mjs"
   }
 }

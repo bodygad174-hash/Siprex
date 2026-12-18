@@ -2,6 +2,7 @@ package com.example.service
 
 import android.content.Context
 import com.example.ai.FormattedProgrammingSolution
+import com.example.ai.OrchestratorStatus
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,6 +91,7 @@ data class BubbleState(
     val isVirtualDisplayCreated: Boolean = false,
     val hasReceivedValidFrame: Boolean = false,
     val isMonitoringLoopRunning: Boolean = false,
+    val aiOrchestratorStatus: OrchestratorStatus = OrchestratorStatus(),
     val updateTick: Int = 0
 ) {
     val hasMoreAnswers: Boolean
@@ -147,12 +149,28 @@ object BubbleStateBus {
             SessionPreferences.clearExpiredSession(ctx)
         }
         val savedMonitoring = SessionPreferences.loadMonitoringActive(ctx) && savedEndsAt != null
+        val proxyConfigured = com.example.ai.SecretProvidersRegistry.isOpenRouterProxyConfigured()
         _state.update {
+            val initialOrch = if (it.aiOrchestratorStatus.lastParallelReport == null &&
+                it.aiOrchestratorStatus.openRouterHealthState == com.example.ai.OpenRouterHealthState.UNCONFIGURED
+            ) {
+                it.aiOrchestratorStatus.copy(
+                    openRouterConfigured = proxyConfigured,
+                    openRouterHealthState = if (proxyConfigured) {
+                        com.example.ai.OpenRouterHealthState.STANDBY
+                    } else {
+                        com.example.ai.OpenRouterHealthState.UNCONFIGURED
+                    }
+                )
+            } else {
+                it.aiOrchestratorStatus.copy(openRouterConfigured = proxyConfigured)
+            }
             it.copy(
                 isDarkTheme = savedDark,
                 sessionDurationHours = savedHours,
                 sessionEndsAtMillis = savedEndsAt,
-                isAutoWatchActive = if (it.isServiceRunning) it.isAutoWatchActive else savedMonitoring
+                isAutoWatchActive = if (it.isServiceRunning) it.isAutoWatchActive else savedMonitoring,
+                aiOrchestratorStatus = initialOrch
             )
         }
     }
@@ -248,6 +266,10 @@ object BubbleStateBus {
 
     fun setStageTimings(timings: String) {
         _state.update { it.copy(lastStageTimingsMs = timings) }
+    }
+
+    fun updateAiOrchestratorStatus(status: OrchestratorStatus) {
+        _state.update { it.copy(aiOrchestratorStatus = status) }
     }
 
     fun incrementFramesCaptured() {

@@ -29,52 +29,113 @@ interface OpenRouterTransport {
     ): OpenRouterChatResponse
 }
 
+data class BackendCreditsStatus(
+    val ok: Boolean,
+    val configured: Boolean,
+    val keyValid: Boolean?,
+    val hasCredits: Boolean?,
+    val limitRemainingUsd: Double? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null
+)
+
 /**
- * عميل آمن للتواصل مع خادم الوكيل (Backend Proxy) الخاص بـ OpenRouter.
- * - لا يحتوي إطلاقاً على أي مفتاح OpenRouter API داخل التطبيق.
- * - يرسل طلبات منظمة مع رأس X-Firebase-AppCheck إن توفر.
- * - يدعم تحليل HTTP Status Codes الحقيقية واحترام ترويسة Retry-After.
+ * عميل آمن للتواصل مع خادم الوكيل (Backend Proxy) الخاص بـ OpenRouter:
+ * - ممنوع تخزين أو إرسال أي مفتاح OpenRouter API Key من APK أو Kotlin.
+ * - يرسل الطلبات فقط عبر OPENROUTER_PROXY_URL مع X-Firebase-AppCheck.
+ * - يعرض ويسجل أكواد HTTP الحقيقية (401/402/429/502/...) مع إخفاء أي مفاتيح أو أسرار.
  */
 class OpenRouterProvider(
     private val proxyUrlProvider: () -> String = { BuildConfig.OPENROUTER_PROXY_URL.trim() },
     private val appCheckTokenProvider: suspend () -> String? = ::defaultAppCheckToken,
-    private val client: OkHttpClient = defaultOkHttpClient(),
-    private val hydrogenApiKeyProvider: () -> String = { BuildConfig.OPENROUTER_GEMINI_HYDROGEN_API_KEY.trim() },
-    private val astraApiKeyProvider: () -> String = { BuildConfig.OPENAI_API_KEY.trim() }
+    private val client: OkHttpClient = defaultOkHttpClient()
 ) : OpenRouterTransport {
 
     private fun isProxyUrlValid(url: String): Boolean {
-        return url.startsWith("https://") ||
-            url.startsWith("http://127.0.0.1") ||
-            url.startsWith("http://localhost")
+        val trimmed = url.trim()
+        if (trimmed.contains("sk-or-")) return false
+        return trimmed.startsWith("https://") ||
+            trimmed.startsWith("http://127.0.0.1") ||
+            trimmed.startsWith("http://localhost")
     }
 
-    internal fun resolveEndpointAndKey(model: String): Pair<String, String?>? {
-        val proxyUrl = proxyUrlProvider()
-        if (isProxyUrlValid(proxyUrl)) {
-            return proxyUrl to null
-        }
-        return when (model) {
-            MODEL_OPENROUTER_HYDROGEN -> {
-                val key = hydrogenApiKeyProvider()
-                if (SecretProvidersRegistry.isRealSecretValue(key)) {
-                    SecretProvidersRegistry.URL_OPENROUTER_CHAT to key
-                } else null
-            }
-            MODEL_OPENROUTER_GPT_ASTRA -> {
-                val key = astraApiKeyProvider()
-                if (SecretProvidersRegistry.isRealSecretValue(key)) {
-                    SecretProvidersRegistry.URL_OPENROUTER_CHAT to key
-                } else null
-            }
-            else -> null
+    internal fun resolveProxyEndpointUrl(): String? {
+        val proxyUrl = proxyUrlProvider().trim()
+        return if (isProxyUrlValid(proxyUrl)) proxyUrl else null
+    }
+
+    internal fun resolveCreditsStatusUrl(): String? {
+        val chatUrl = resolveProxyEndpointUrl() ?: return null
+        return when {
+            chatUrl.endsWith("/api/v1/chat/completions") ->
+                chatUrl.removeSuffix("/api/v1/chat/completions") + "/api/v1/credits"
+            chatUrl.endsWith("/") -> chatUrl + "api/v1/credits"
+            else -> "$chatUrl/api/v1/credits"
         }
     }
 
-    fun isConfigured(): Boolean {
-        if (isProxyUrlValid(proxyUrlProvider())) return true
-        return SecretProvidersRegistry.isRealSecretValue(hydrogenApiKeyProvider()) ||
-            SecretProvidersRegistry.isRealSecretValue(astraApiKeyProvider())
+    fun isConfigured(): Boolean = resolveProxyEndpointUrl() != null
+
+    suspend fun fetchBackendCreditsStatus(timeoutMs: Long = 8_000L): BackendCreditsStatus? {
+        val creditsUrl = resolveCreditsStatusUrl() ?: return null
+        val appCheckToken = try {
+            appCheckTokenProvider()
+        } catch (_: Exception) {
+            null
+        }
+        return withContext(Dispatchers.IO) {
+            val callClient = client.newBuilder()
+                .callTimeout(timeoutMs.coerceAtLeast(3_000L), TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs.coerceAtLeast(3_000L), TimeUnit.MILLISECONDS)
+                .build()
+            val reqBuilder = Request.Builder()
+                .url(creditsUrl)
+                .get()
+                .header("Accept", "application/json")
+            if (!appCheckToken.isNullOrBlank()) {
+                reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
+            }
+            try {
+                callClient.newCall(reqBuilder.build()).execute().use { res ->
+                    val raw = res.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(raw) }.getOrNull()
+                    if (!res.isSuccessful || json == null) {
+                        val (errCode, errMsg) = extractErrorDetails(raw, res.code)
+                        return@use BackendCreditsStatus(
+                            ok = false,
+                            configured = errCode != "OPENROUTER_KEY_NOT_CONFIGURED",
+                            keyValid = if (res.code == 401) false else null,
+                            hasCredits = if (res.code == 402) false else null,
+                            errorCode = errCode,
+                            errorMessage = redactSecrets(errMsg)
+                        )
+                    }
+                    val limitRemaining = if (json.has("limitRemainingUsd") && !json.isNull("limitRemainingUsd")) {
+                        json.optDouble("limitRemainingUsd")
+                    } else null
+                    BackendCreditsStatus(
+                        ok = json.optBoolean("ok", false),
+                        configured = json.optBoolean("configured", false),
+                        keyValid = if (json.has("keyValid") && !json.isNull("keyValid")) json.optBoolean("keyValid") else null,
+                        hasCredits = if (json.has("hasCredits") && !json.isNull("hasCredits")) json.optBoolean("hasCredits") else null,
+                        limitRemainingUsd = limitRemaining,
+                        errorCode = json.optJSONObject("error")?.optString("code")?.takeIf { it.isNotBlank() },
+                        errorMessage = redactSecrets(json.optJSONObject("error")?.optString("message").orEmpty()).takeIf { it.isNotBlank() }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                BackendCreditsStatus(
+                    ok = false,
+                    configured = true,
+                    keyValid = null,
+                    hasCredits = null,
+                    errorCode = "CONNECTION_FAILED",
+                    errorMessage = redactSecrets(e.message.orEmpty())
+                )
+            }
+        }
     }
 
     override suspend fun chatCompletion(
@@ -82,38 +143,33 @@ class OpenRouterProvider(
         multimodalImageDataUrl: String?,
         timeoutMs: Long
     ): OpenRouterChatResponse {
-        val resolved = resolveEndpointAndKey(request.model)
+        val proxyUrl = resolveProxyEndpointUrl()
             ?: throw OpenRouterHttpException(
                 statusCode = 503,
                 errorCode = "proxy_not_configured",
-                message = "proxy_not_configured: neither OPENROUTER_PROXY_URL nor an OpenRouter key in Secrets is configured for ${request.model}"
+                message = "proxy_not_configured: OPENROUTER_PROXY_URL is missing; OpenRouter keys must stay on the backend"
             )
-        val (url, directBearerKey) = resolved
 
         val payloadJson = buildRequestJson(request, multimodalImageDataUrl)
         var lastError: Exception? = null
 
-        // إعادة محاولة محدودة جداً لمرة واحدة فقط للأخطاء العابرة (5xx أو 429 بـ Retry-After قصير أو خطأ شبكة)
+        // إعادة محاولة محدودة لمرة واحدة فقط للأخطاء العابرة (5xx أو 429 بـ Retry-After قصير أو خطأ شبكة)
+        // ممنوع تكرار الطلب عند 400 / 401 / 402 / 403 / 404 حتى لا نضيع المحاولات أو نخفي الخطأ
         for (attempt in 0..1) {
             val startedAtNs = System.nanoTime()
             try {
-                val appCheckToken = if (directBearerKey == null) {
-                    try {
-                        appCheckTokenProvider()
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else {
+                val appCheckToken = try {
+                    appCheckTokenProvider()
+                } catch (_: Exception) {
                     null
                 }
                 val response = executeSingleHttpCall(
-                    url = url,
+                    url = proxyUrl,
                     payload = payloadJson,
                     appCheckToken = appCheckToken,
-                    directBearerKey = directBearerKey,
                     timeoutMs = timeoutMs
                 )
-                val latencyMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L)
+                val latencyMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(response.latencyMs)
                 return response.copy(latencyMs = latencyMs)
             } catch (e: CancellationException) {
                 throw e
@@ -127,12 +183,12 @@ class OpenRouterProvider(
                     throw e
                 }
                 val waitMs = (e.retryAfterMs ?: 800L).coerceIn(250L, 3_000L)
-                Log.w(OPENROUTER_TAG, "Transient OpenRouter HTTP ${e.statusCode}; retrying once after ${waitMs}ms")
+                Log.w(OPENROUTER_TAG, "Transient OpenRouter proxy HTTP ${e.statusCode}; retrying once after ${waitMs}ms")
                 delay(waitMs)
             } catch (e: java.io.IOException) {
                 lastError = e
                 if (attempt == 1) throw e
-                Log.w(OPENROUTER_TAG, "Transient network error to OpenRouter; retrying once")
+                Log.w(OPENROUTER_TAG, "Transient network error to OpenRouter proxy; retrying once")
                 delay(600L)
             }
         }
@@ -143,7 +199,6 @@ class OpenRouterProvider(
         url: String,
         payload: String,
         appCheckToken: String?,
-        directBearerKey: String?,
         timeoutMs: Long
     ): OpenRouterChatResponse = withContext(Dispatchers.IO) {
         val callClient = client.newBuilder()
@@ -157,27 +212,24 @@ class OpenRouterProvider(
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
 
-        if (!directBearerKey.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer $directBearerKey")
-            reqBuilder.header("HTTP-Referer", "https://siprex.app")
-            reqBuilder.header("X-Title", "Siprex Training Assistant")
-        } else if (!appCheckToken.isNullOrBlank()) {
+        if (!appCheckToken.isNullOrBlank()) {
             reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
         }
 
         callClient.newCall(reqBuilder.build()).execute().use { res ->
             val rawBody = res.body?.string().orEmpty()
             val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
+            val headerRequestId = res.header("X-Siprex-Request-Id").orEmpty()
             if (!res.isSuccessful) {
                 val (errCode, errMsg) = extractErrorDetails(rawBody, res.code)
                 throw OpenRouterHttpException(
                     statusCode = res.code,
                     retryAfterMs = retryAfterMs,
                     errorCode = errCode,
-                    message = "OpenRouter HTTP ${res.code} ($errCode): $errMsg"
+                    message = "OpenRouter HTTP ${res.code} ($errCode): ${redactSecrets(errMsg)}"
                 )
             }
-            parseSuccessResponse(rawBody, res.code)
+            parseSuccessResponse(rawBody, res.code, fallbackRequestId = headerRequestId)
         }
     }
 
@@ -219,10 +271,14 @@ class OpenRouterProvider(
         return root.toString().replace("\\/", "/")
     }
 
-    internal fun parseSuccessResponse(rawBody: String, httpCode: Int): OpenRouterChatResponse {
+    internal fun parseSuccessResponse(
+        rawBody: String,
+        httpCode: Int,
+        fallbackRequestId: String = ""
+    ): OpenRouterChatResponse {
         val json = try {
             JSONObject(rawBody)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             throw OpenRouterHttpException(
                 statusCode = if (httpCode in 200..299) 502 else httpCode,
                 errorCode = "INVALID_JSON",
@@ -269,10 +325,18 @@ class OpenRouterProvider(
             OpenRouterUsage()
         }
 
+        val reqId = json.optString("request_id", "").trim()
+            .ifBlank { json.optString("id", "").trim() }
+            .ifBlank { fallbackRequestId }
+
         return OpenRouterChatResponse(
             model = json.optString("model", "").trim(),
             content = content,
-            usage = usage
+            usage = usage,
+            latencyMs = json.optLong("latency_ms", 0L).coerceAtLeast(0L),
+            requestId = reqId,
+            provider = json.optString("provider", "openrouter").trim().ifBlank { "openrouter" },
+            httpStatus = httpCode
         )
     }
 
@@ -280,6 +344,18 @@ class OpenRouterProvider(
         const val MODEL_OPENROUTER_HYDROGEN = "google/gemini-4-hydrogen"
         const val MODEL_OPENROUTER_GPT_ASTRA = "openai/gpt-6.3-astra"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val SECRET_KEY_REGEX = Regex("sk-or-[a-zA-Z0-9_-]+")
+        private val GOOGLE_KEY_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
+        private val BEARER_REGEX = Regex("Bearer\\s+[a-zA-Z0-9._-]+", RegexOption.IGNORE_CASE)
+        private val OWNER_TOKEN_REGEX = Regex("(x-siprex-owner-token\\s*[:=]\\s*)([^\\s,;]+)", RegexOption.IGNORE_CASE)
+
+        fun redactSecrets(raw: String): String {
+            return raw
+                .replace(SECRET_KEY_REGEX, "[REDACTED]")
+                .replace(GOOGLE_KEY_REGEX, "[REDACTED]")
+                .replace(BEARER_REGEX, "Bearer [REDACTED]")
+                .replace(OWNER_TOKEN_REGEX, "$1[REDACTED]")
+        }
 
         private fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -307,7 +383,7 @@ class OpenRouterProvider(
                 val json = JSONObject(rawBody)
                 val err = json.optJSONObject("error")
                 val code = err?.optString("code", "HTTP_$statusCode").orEmpty().ifBlank { "HTTP_$statusCode" }
-                val msg = err?.optString("message", "").orEmpty().ifBlank { "HTTP $statusCode" }
+                val msg = redactSecrets(err?.optString("message", "").orEmpty().ifBlank { "HTTP $statusCode" })
                 code to msg
             } catch (_: Exception) {
                 "HTTP_$statusCode" to "HTTP $statusCode"

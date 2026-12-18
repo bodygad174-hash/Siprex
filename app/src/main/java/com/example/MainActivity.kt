@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,6 +24,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,14 +40,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RemoveRedEye
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,6 +60,10 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -63,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +84,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -82,13 +94,23 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.AiOperationMode
+import com.example.ai.OwnerDashboardSnapshot
 import com.example.ai.SecretProvidersRegistry
+import com.example.ai.SiprexBackendClient
 import com.example.ai.configureAppCheck
+import com.example.offline.DeviceCapabilityInspector
+import com.example.offline.LlamaNativeBridge
+import com.example.offline.OfflineModelDownloadManager
 import com.example.service.BubbleStateBus
 import com.example.service.CaptureConsentState
 import com.example.service.CapturePipelineStatus
 import com.example.service.FloatingBubbleService
 import com.example.service.ScreenCaptureHolder
+import com.example.service.SessionPreferences
+import com.example.ui.screens.AiStatusAndSettingsScreen
+import com.example.ui.screens.OfflineAiManagerScreen
+import com.example.ui.screens.OwnerDashboardScreen
 import com.example.ui.theme.DarkAmber
 import com.example.ui.theme.DarkAmberContainer
 import com.example.ui.theme.DarkSuccess
@@ -98,6 +120,14 @@ import com.example.ui.theme.LightAmberContainer
 import com.example.ui.theme.LightSuccess
 import com.example.ui.theme.LightSuccessContainer
 import com.example.ui.theme.TrainingBubbleTheme
+import kotlinx.coroutines.launch
+
+enum class SiprexNavTab(val testTag: String) {
+    MONITOR("tab_monitor"),
+    AI_STATUS("tab_ai_status"),
+    OFFLINE_AI("tab_offline_ai"),
+    OWNER("tab_owner")
+}
 
 private const val PREFS_NAME = "tofas_assistant_prefs"
 private const val KEY_DARK_THEME = "dark_theme"
@@ -119,14 +149,79 @@ class MainActivity : ComponentActivity() {
 private fun TofasAssistantApp() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
+    var currentTab by remember { mutableStateOf(SiprexNavTab.MONITOR) }
     var isDarkTheme by remember { mutableStateOf(prefs.getBoolean(KEY_DARK_THEME, true)) }
     var selectedSessionHours by remember {
         mutableStateOf(if (prefs.getInt(KEY_SESSION_HOURS, 24) == 48) 48 else 24)
     }
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     val bubbleState by BubbleStateBus.state.collectAsStateWithLifecycle()
+
+    val backendClient = remember(context) { SiprexBackendClient(context = context.applicationContext) }
+    val offlineDownloadManager = remember(context) { OfflineModelDownloadManager(context.applicationContext) }
+    val offlineStates by offlineDownloadManager.states.collectAsStateWithLifecycle()
+    var deviceCaps by remember { mutableStateOf(DeviceCapabilityInspector.inspect(context.applicationContext)) }
+    var backendUrl by remember {
+        mutableStateOf(
+            SessionPreferences.loadBackendBaseUrl(context.applicationContext)
+                .ifBlank { BuildConfig.OPENROUTER_PROXY_URL.trim() }
+        )
+    }
+    var aiOperationMode by remember {
+        mutableStateOf(AiOperationMode.fromKey(SessionPreferences.loadAiOperationModeKey(context.applicationContext)))
+    }
+    var isRefreshingStatus by remember { mutableStateOf(false) }
+    var ownerSnapshot by remember { mutableStateOf<OwnerDashboardSnapshot?>(null) }
+    var isLoadingOwner by remember { mutableStateOf(false) }
+    var ownerStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = currentTab != SiprexNavTab.MONITOR) {
+        currentTab = SiprexNavTab.MONITOR
+    }
+
+    fun refreshCloudAndOfflineStatus(forceCatalog: Boolean = false) {
+        coroutineScope.launch {
+            isRefreshingStatus = true
+            try {
+                deviceCaps = DeviceCapabilityInspector.inspect(context.applicationContext)
+                val readyOffline = offlineDownloadManager.getReadyModelFile()
+                val statusResp = if (backendClient.isConfigured()) backendClient.fetchStatus() else null
+                val catalog = if (backendClient.isConfigured()) {
+                    backendClient.fetchVerifiedFreeModels(forceRefresh = forceCatalog)
+                } else {
+                    emptyList()
+                }
+                val currentOrch = BubbleStateBus.state.value.aiOrchestratorStatus
+                BubbleStateBus.updateAiOrchestratorStatus(
+                    currentOrch.copy(
+                        operationMode = aiOperationMode,
+                        quotaSnapshot = statusResp?.quota ?: currentOrch.quotaSnapshot,
+                        cloudAvailable = statusResp?.ok == true,
+                        offlineAvailable = readyOffline != null && LlamaNativeBridge.isNativeLibraryAvailable(),
+                        offlineStatusSummary = when {
+                            readyOffline != null && LlamaNativeBridge.isNativeLibraryAvailable() ->
+                                "جاهز: ${readyOffline.first.displayName}"
+                            readyOffline != null ->
+                                "${readyOffline.first.displayName} (تحليل سكوني فقط بدون JNI)"
+                            else -> "لم يتم تنزيل نموذج بعد"
+                        },
+                        providerStatuses = statusResp?.providers ?: currentOrch.providerStatuses,
+                        verifiedFreeCatalog = if (catalog.isNotEmpty()) catalog else currentOrch.verifiedFreeCatalog,
+                        lastConnectionError = statusResp?.errorMessage
+                    )
+                )
+            } finally {
+                isRefreshingStatus = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshCloudAndOfflineStatus(forceCatalog = false)
+    }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember {
@@ -271,27 +366,68 @@ private fun TofasAssistantApp() {
         val amberColor = if (isDarkTheme) DarkAmber else LightAmber
         val amberBg = if (isDarkTheme) DarkAmberContainer else LightAmberContainer
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(bgGradient)
         ) {
-            Scaffold(containerColor = Color.Transparent) { innerPadding ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+            val useNavRail = maxWidth >= 600.dp
+
+            val tabItems = listOf(
+                Triple(SiprexNavTab.MONITOR, stringResource(R.string.nav_monitor), Icons.Rounded.SmartToy),
+                Triple(SiprexNavTab.AI_STATUS, stringResource(R.string.nav_ai_status), Icons.Rounded.CloudQueue),
+                Triple(SiprexNavTab.OFFLINE_AI, stringResource(R.string.nav_offline_ai), Icons.Rounded.DownloadForOffline),
+                Triple(SiprexNavTab.OWNER, stringResource(R.string.nav_owner), Icons.Rounded.AdminPanelSettings)
+            )
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (useNavRail) {
+                    NavigationRail(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)) {
+                        tabItems.forEach { (tab, label, icon) ->
+                            NavigationRailItem(
+                                selected = currentTab == tab,
+                                onClick = { currentTab = tab },
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag(tab.testTag)
+                            )
+                        }
+                    }
+                }
+
+                Scaffold(
+                    containerColor = Color.Transparent,
+                    bottomBar = {
+                        if (!useNavRail) {
+                            NavigationBar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)) {
+                                tabItems.forEach { (tab, label, icon) ->
+                                    NavigationBarItem(
+                                        selected = currentTab == tab,
+                                        onClick = { currentTab = tab },
+                                        icon = { Icon(icon, contentDescription = label) },
+                                        label = { Text(label) },
+                                        modifier = Modifier.testTag(tab.testTag)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                ) { innerPadding ->
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 520.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 560.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
                         // شريط علوي أنيق بألوان منصة توفاس وسيبريكس
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -323,7 +459,7 @@ private fun TofasAssistantApp() {
                                         prefs.edit().putBoolean(KEY_DARK_THEME, isDarkTheme).apply()
                                     },
                                     modifier = Modifier
-                                        .size(44.dp)
+                                        .size(48.dp)
                                         .testTag("theme_toggle_button")
                                 ) {
                                     Icon(
@@ -335,7 +471,92 @@ private fun TofasAssistantApp() {
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        when (currentTab) {
+                            SiprexNavTab.AI_STATUS -> {
+                                AiStatusAndSettingsScreen(
+                                    orchestratorStatus = bubbleState.aiOrchestratorStatus.copy(
+                                        operationMode = aiOperationMode
+                                    ),
+                                    backendUrl = backendUrl,
+                                    isRefreshing = isRefreshingStatus,
+                                    onSaveBackendUrl = { raw ->
+                                        val cleaned = raw.trim()
+                                        backendUrl = cleaned
+                                        SessionPreferences.saveBackendBaseUrl(context.applicationContext, cleaned)
+                                        refreshCloudAndOfflineStatus(forceCatalog = true)
+                                    },
+                                    onRefreshStatus = { refreshCloudAndOfflineStatus(forceCatalog = true) },
+                                    onOperationModeSelected = { nextMode ->
+                                        aiOperationMode = nextMode
+                                        SessionPreferences.saveAiOperationModeKey(context.applicationContext, nextMode.key)
+                                        BubbleStateBus.updateAiOrchestratorStatus(
+                                            bubbleState.aiOrchestratorStatus.copy(operationMode = nextMode)
+                                        )
+                                    }
+                                )
+                            }
+
+                            SiprexNavTab.OFFLINE_AI -> {
+                                OfflineAiManagerScreen(
+                                    deviceCaps = deviceCaps,
+                                    modelStates = offlineStates,
+                                    nativeEngineAvailable = LlamaNativeBridge.isNativeLibraryAvailable(),
+                                    onRefreshDeviceCaps = {
+                                        deviceCaps = DeviceCapabilityInspector.inspect(context.applicationContext)
+                                    },
+                                    onStartOrResumeDownload = { modelId, consented, allowMetered ->
+                                        offlineDownloadManager.startOrResumeDownload(
+                                            modelId = modelId,
+                                            userConsented = consented,
+                                            allowMeteredCellular = allowMetered
+                                        )
+                                    },
+                                    onPauseDownload = { modelId ->
+                                        offlineDownloadManager.pauseDownload(modelId)
+                                    },
+                                    onDeleteModel = { modelId ->
+                                        offlineDownloadManager.deleteModel(modelId)
+                                    }
+                                )
+                            }
+
+                            SiprexNavTab.OWNER -> {
+                                OwnerDashboardScreen(
+                                    snapshot = ownerSnapshot,
+                                    isLoading = isLoadingOwner,
+                                    statusMessage = ownerStatusMessage,
+                                    onLoadDashboard = { token, forceRefresh ->
+                                        coroutineScope.launch {
+                                            isLoadingOwner = true
+                                            ownerStatusMessage = null
+                                            try {
+                                                ownerSnapshot = backendClient.fetchOwnerDashboard(token, forceRefresh)
+                                                if (ownerSnapshot?.ok == true) {
+                                                    ownerStatusMessage = "تم تحديث لوحة المالك بنجاح"
+                                                }
+                                            } finally {
+                                                isLoadingOwner = false
+                                            }
+                                        }
+                                    },
+                                    onToggleProvider = { token, providerId, enabled ->
+                                        coroutineScope.launch {
+                                            isLoadingOwner = true
+                                            try {
+                                                val (ok, msg) = backendClient.toggleOwnerProvider(token, providerId, enabled)
+                                                ownerStatusMessage = msg
+                                                if (ok) {
+                                                    ownerSnapshot = backendClient.fetchOwnerDashboard(token, forceRefresh = false)
+                                                }
+                                            } finally {
+                                                isLoadingOwner = false
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+
+                            SiprexNavTab.MONITOR -> {
 
                         // شعار وهوية مساعد توفاس
                         val statusChipColor by animateColorAsState(
@@ -438,8 +659,10 @@ private fun TofasAssistantApp() {
                                 }
                             }
 
-                            val providersSummary = remember {
-                                SecretProvidersRegistry.describeActiveProvidersSummaryArabic()
+                            val providersSummary = remember(bubbleState.aiOrchestratorStatus) {
+                                SecretProvidersRegistry.describeActiveProvidersSummaryArabic(
+                                    orchestratorStatus = bubbleState.aiOrchestratorStatus
+                                )
                             }
                             Text(
                                 text = providersSummary,
@@ -669,6 +892,9 @@ private fun TofasAssistantApp() {
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
+                            }
+                        }
+                        }
                     }
                 }
             }

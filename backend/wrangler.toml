@@ -1,0 +1,21 @@
+name = "siprex-zero-cost-ai"
+main = "src/worker.mjs"
+compatibility_date = "2025-10-01"
+workers_dev = true
+
+[vars]
+FREE_ONLY = "true"
+PAID_FALLBACK_ALLOWED = "false"
+BILLING_ENABLED = "false"
+NORMAL_DAILY_QUESTIONS_PER_USER = "20"
+MAX_DAILY_QUESTIONS_PER_USER = "50"
+GLOBAL_DAILY_REQUEST_CAP = "25000"
+PER_PROVIDER_CONCURRENCY_CAP = "6"
+
+[[durable_objects.bindings]]
+name = "SIPREX_LEDGER"
+class_name = "SiprexLedgerDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SiprexLedgerDO"]

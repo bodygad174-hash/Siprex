@@ -2,8 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- صلاحية الإنترنت للاتصال بـ Gemini عبر Firebase AI Logic -->
+    <!-- صلاحية الإنترنت للاتصال بالخادم المجاني وتنزيل نماذج الذكاء المحلي -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- صلاحية فحص حالة الشبكة (Wi-Fi / غير محدودة) قبل تنزيل نماذج GGUF الكبيرة -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- صلاحية الظهور فوق التطبيقات الأخرى (الفقاعة العائمة) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />

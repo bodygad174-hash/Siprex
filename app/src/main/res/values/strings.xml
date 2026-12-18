@@ -9,4 +9,8 @@
     <string name="bubble_cd_close">إغلاق الفقاعة</string>
     <string name="bubble_cd_toggle_size">تصغير أو توسيع الفقاعة</string>
     <string name="bubble_waiting_text">جاهز</string>
+    <string name="nav_monitor">المراقبة</string>
+    <string name="nav_ai_status">الذكاء والحصة</string>
+    <string name="nav_offline_ai">المحلي GGUF</string>
+    <string name="nav_owner">المالك</string>
 </resources>

@@ -17,8 +17,12 @@ import java.net.SocketTimeoutException
 
 enum class ProviderKind {
     GEMINI_PRIMARY,
+    GEMINI_DEVELOPER_FREE,
     OPENROUTER_HYDROGEN,
     OPENROUTER_GPT_ASTRA,
+    OPENROUTER_DYNAMIC_FREE,
+    FUTURE_FREE_PROVIDER,
+    LOCAL_OFFLINE,
     ZHIPU_DIRECT,
     OPENAI_DIRECT,
     CUSTOM_COMPATIBLE
@@ -28,6 +32,27 @@ enum class PrimaryHealthState {
     HEALTHY,
     COOLDOWN,
     PROBING
+}
+
+enum class OpenRouterHealthState {
+    UNCONFIGURED,
+    STANDBY,
+    PARALLEL_ACTIVE,
+    PARTIAL_SUCCESS,
+    INSUFFICIENT_CREDITS,
+    UNAUTHORIZED,
+    FORBIDDEN,
+    RATE_LIMITED,
+    CONNECTION_ERROR,
+    VERIFICATION_FAILED,
+    FAILED
+}
+
+enum class ModelHealthStatus {
+    UNKNOWN,
+    WORKING,
+    FAILED,
+    NOT_CONFIGURED
 }
 
 sealed class AiProviderError {
@@ -54,11 +79,63 @@ class OpenRouterHttpException(
     message: String
 ) : RuntimeException(message)
 
+data class ParallelModelExecutionLog(
+    val requestId: String,
+    val modelId: String,
+    val shortModelName: String,
+    val provider: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val httpStatus: Int,
+    val success: Boolean,
+    val responseTimeMs: Long,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val costUsd: Double = 0.0
+)
+
+data class ParallelBatchExecutionReport(
+    val batchId: String,
+    val batchStartMs: Long,
+    val batchEndMs: Long,
+    val hydrogenLog: ParallelModelExecutionLog?,
+    val astraLog: ParallelModelExecutionLog?,
+    val parallelExecution: Boolean,
+    val usedParallelEndpoint: Boolean = false
+) {
+    fun formatProofBlock(): String {
+        val hStatus = if (hydrogenLog?.success == true) "SUCCESS" else "FAILED"
+        val aStatus = if (astraLog?.success == true) "SUCCESS" else "FAILED"
+        return buildString {
+            appendLine("gemini-4-hydrogen: $hStatus")
+            appendLine("gpt-6.3-astra: $aStatus")
+            append("parallel_execution: $parallelExecution")
+        }
+    }
+
+    fun formatCompactTimingsLine(): String {
+        fun fmt(label: String, log: ParallelModelExecutionLog?): String {
+            if (log == null) return "$label:SKIPPED"
+            return if (log.success) {
+                "$label:OK(${log.responseTimeMs}ms,200)"
+            } else {
+                val codePart = log.errorCode?.takeIf { it.isNotBlank() } ?: "ERR"
+                "$label:FAILED(${log.httpStatus},$codePart)"
+            }
+        }
+        return "parallel=$parallelExecution | ${fmt("gemini-4-hydrogen", hydrogenLog)} | ${fmt("gpt-6.3-astra", astraLog)}"
+    }
+}
+
 class ParallelFallbackFailedException(
     val hydrogenError: AiProviderError,
     val astraError: AiProviderError,
     val primaryError: AiProviderError,
-    message: String
+    message: String,
+    val executionReport: ParallelBatchExecutionReport? = null
 ) : RuntimeException(message)
 
 data class OpenRouterMessage(
@@ -70,7 +147,7 @@ data class OpenRouterChatRequest(
     val model: String,
     val messages: List<OpenRouterMessage>,
     val stream: Boolean = false,
-    val maxTokens: Int = 2048,
+    val maxTokens: Int = 1536,
     val temperature: Double = 0.1
 )
 
@@ -85,7 +162,10 @@ data class OpenRouterChatResponse(
     val model: String,
     val content: String,
     val usage: OpenRouterUsage = OpenRouterUsage(),
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val requestId: String = "",
+    val provider: String = "openrouter",
+    val httpStatus: Int = 200
 )
 
 data class ProviderTelemetryEntry(
@@ -104,7 +184,34 @@ data class OrchestratorStatus(
     val lastActiveProvider: ProviderKind = ProviderKind.GEMINI_PRIMARY,
     val sessionCostUsd: Double = 0.0,
     val primaryRecoveriesCount: Int = 0,
-    val parallelFailoversCount: Int = 0
+    val parallelFailoversCount: Int = 0,
+    val openRouterConfigured: Boolean = false,
+    val openRouterHealthState: OpenRouterHealthState = OpenRouterHealthState.UNCONFIGURED,
+    val hydrogenHealth: ModelHealthStatus = ModelHealthStatus.UNKNOWN,
+    val hydrogenLastHttpStatus: Int? = null,
+    val hydrogenLastErrorCode: String? = null,
+    val astraHealth: ModelHealthStatus = ModelHealthStatus.UNKNOWN,
+    val astraLastHttpStatus: Int? = null,
+    val astraLastErrorCode: String? = null,
+    val lastParallelReport: ParallelBatchExecutionReport? = null,
+    val lastVerificationError: String? = null,
+    val lastConnectionError: String? = null,
+    // Zero-Cost Platform fields
+    val routingMode: RoutingMode = RoutingMode.ZERO_COST_SMART_SINGLE,
+    val operationMode: AiOperationMode = AiOperationMode.AUTO_CLOUD_THEN_OFFLINE,
+    val freeOnlyVerified: Boolean = true,
+    val paidFallbackAllowed: Boolean = false,
+    val billingEnabled: Boolean = false,
+    val activeProviderId: String = "gemini",
+    val activeModelId: String = "",
+    val activeModelCapabilities: List<CapabilityCategory> = emptyList(),
+    val quotaSnapshot: QuotaStatusSnapshot? = null,
+    val cloudAvailable: Boolean = false,
+    val offlineAvailable: Boolean = false,
+    val offlineStatusSummary: String = "",
+    val lastExecutionDisclosure: CodeExecutionDisclosure? = null,
+    val providerStatuses: List<ProviderRuntimeStatus> = emptyList(),
+    val verifiedFreeCatalog: List<ModelMetadata> = emptyList()
 )
 
 object AIErrorClassifier {
@@ -254,8 +361,17 @@ object AIErrorClassifier {
         return when (error) {
             is AiProviderError.QuotaExceeded -> "تم استنفاد الحصة المؤقتة للذكاء الاصطناعي"
             is AiProviderError.RateLimited -> "تم تجاوز معدل الطلبات مؤقتاً (429)"
-            is AiProviderError.InsufficientCredits -> "الرصيد غير كافٍ لدى المزود الاحتياطي (402)"
-            is AiProviderError.Unauthorized -> "فشلت مصادقة المزود الخلفي (401)"
+            is AiProviderError.InsufficientCredits -> {
+                val lower = error.detail.lowercase()
+                when {
+                    "server_daily_budget" in lower || "daily spend protection" in lower ->
+                        "تم بلوغ حد الإنفاق اليومي على الخادم (402)"
+                    "key_limit" in lower || "key limit" in lower || "spending limit" in lower ->
+                        "تم بلوغ حد الإنفاق لمفتاح OpenRouter (HTTP 402)"
+                    else -> "HTTP 402 — الرصيد غير كافٍ لدى المزود الاحتياطي (يرجى شحن OpenRouter)"
+                }
+            }
+            is AiProviderError.Unauthorized -> "فشلت مصادقة المزود الخلفي أو مفتاح OpenRouter غير صالح (401)"
             is AiProviderError.Forbidden -> "تم رفض الوصول أو بلوغ حد الإنفاق (403)"
             is AiProviderError.ModelUnavailable -> "النموذج غير متاح حالياً (404)"
             is AiProviderError.BadRequest -> "صيغة الطلب غير صالحة (400)"

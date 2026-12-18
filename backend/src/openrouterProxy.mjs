@@ -1,6 +1,14 @@
-import { ALLOWED_MODELS, OPENROUTER_CHAT_URL } from "./config.mjs";
+import crypto from "node:crypto";
+import { ALLOWED_MODELS, OPENROUTER_CHAT_URL, OPENROUTER_KEY_INFO_URL } from "./config.mjs";
 
 const RETRY_AFTER_MAX_SECONDS = 300;
+const MIN_AFFORDABLE_TOKENS_FOR_SINGLE_ADJUST = 512;
+
+export function redactSecrets(text) {
+  return String(text || "")
+    .replace(/sk-or-[a-zA-Z0-9_-]+/g, "[REDACTED]")
+    .replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "Bearer [REDACTED]");
+}
 
 function constantTimeEquals(a, b) {
   if (!a || !b || a.length !== b.length) return false;
@@ -83,13 +91,13 @@ export async function verifyClientRequest(headers, config) {
   return { ok: false, statusCode: 401, code: "AUTHENTICATION_REQUIRED", clientId: "anonymous" };
 }
 
-export function validateChatPayload(body, config) {
+export function validateChatPayload(body, config, { requireModel = true } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, error: "Request body must be a JSON object" };
   }
 
   const model = typeof body.model === "string" ? body.model.trim() : "";
-  if (!ALLOWED_MODELS.has(model)) {
+  if (requireModel && !ALLOWED_MODELS.has(model)) {
     return { ok: false, error: `Unsupported or disallowed model: ${model || "empty"}` };
   }
 
@@ -150,7 +158,7 @@ export function validateChatPayload(body, config) {
 
   const requestedMaxTokens = Number.isFinite(body.max_tokens)
     ? Math.trunc(body.max_tokens)
-    : 2048;
+    : Math.min(1536, config.maxTokensCap);
   const maxTokens = Math.max(64, Math.min(config.maxTokensCap, requestedMaxTokens));
   const temperature = Number.isFinite(body.temperature)
     ? Math.max(0, Math.min(1, Number(body.temperature)))
@@ -173,21 +181,418 @@ export function validateChatPayload(body, config) {
   return { ok: true, payload };
 }
 
-export async function handleProxyRequest({ headers, body, remoteAddress, config, limiter, fetchFn = fetch }) {
+export function diagnoseOpenRouter402(rawErrorMessage, parsedJson = null) {
+  const safeMsg = redactSecrets(rawErrorMessage || parsedJson?.error?.message || "");
+  const lower = safeMsg.toLowerCase();
+  const affordMatch = lower.match(/can only afford\s+(\d+)/i);
+  const affordableTokens = affordMatch ? Number.parseInt(affordMatch[1], 10) : null;
+
+  if (lower.includes("key limit") || lower.includes("spend limit") || lower.includes("spending limit")) {
+    return {
+      code: "OPENROUTER_KEY_LIMIT_EXCEEDED",
+      affordableTokens: null,
+      requiresCreditTopUp: false,
+      summary: safeMsg || "OpenRouter API key spending limit exceeded"
+    };
+  }
+
+  if (affordableTokens !== null && Number.isFinite(affordableTokens)) {
+    return {
+      code: affordableTokens >= MIN_AFFORDABLE_TOKENS_FOR_SINGLE_ADJUST
+        ? "OPENROUTER_MAX_TOKENS_EXCEEDS_CREDITS"
+        : "OPENROUTER_INSUFFICIENT_CREDITS",
+      affordableTokens,
+      requiresCreditTopUp: affordableTokens < MIN_AFFORDABLE_TOKENS_FOR_SINGLE_ADJUST,
+      summary: safeMsg || `Insufficient credits (can afford ${affordableTokens} tokens)`
+    };
+  }
+
+  return {
+    code: "OPENROUTER_INSUFFICIENT_CREDITS",
+    affordableTokens: null,
+    requiresCreditTopUp: true,
+    summary: safeMsg || "Insufficient credits on OpenRouter account"
+  };
+}
+
+function defaultTelemetryLogger(entry) {
+  if (process.env.NODE_ENV === "test") return;
+  console.log(JSON.stringify(entry));
+}
+
+function extractTextContent(parsedJson) {
+  const rawContent = parsedJson?.choices?.[0]?.message?.content;
+  if (typeof rawContent === "string") return rawContent.trim();
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => (typeof part === "string" ? part : part?.text || ""))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
+  return "";
+}
+
+async function executeUpstreamOpenRouterCall({
+  payload,
+  config,
+  fetchFn,
+  requestId,
+  parallelBatchId = null,
+  logger = defaultTelemetryLogger
+}) {
+  const startTimeMs = Date.now();
+  const startTimeIso = new Date(startTimeMs).toISOString();
+
+  let upstreamRes;
+  let rawText = "";
+  try {
+    upstreamRes = await fetchFn(OPENROUTER_CHAT_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.openRouterApiKey}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://siprex.app",
+        "X-Title": "Siprex Training Assistant"
+      },
+      body: JSON.stringify(payload)
+    });
+    rawText = await upstreamRes.text();
+  } catch (err) {
+    const endTimeMs = Date.now();
+    const latencyMs = Math.max(0, endTimeMs - startTimeMs);
+    const telemetry = {
+      type: "openrouter_request",
+      requestId,
+      parallelBatchId,
+      modelId: payload.model,
+      provider: "openrouter",
+      startTimeIso,
+      endTimeIso: new Date(endTimeMs).toISOString(),
+      startTimeMs,
+      endTimeMs,
+      httpStatus: 502,
+      status: "FAILED",
+      responseTimeMs: latencyMs,
+      errorCode: "UPSTREAM_UNREACHABLE",
+      tokenUsage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      costUsd: 0
+    };
+    logger(telemetry);
+    return {
+      ok: false,
+      statusCode: 502,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Siprex-Request-Id": requestId,
+        "X-Siprex-Latency-Ms": String(latencyMs)
+      },
+      body: {
+        request_id: requestId,
+        error: { code: "UPSTREAM_UNREACHABLE", message: redactSecrets(err?.message || "Failed to reach OpenRouter upstream") }
+      },
+      telemetry
+    };
+  }
+
+  const endTimeMs = Date.now();
+  const latencyMs = Math.max(0, endTimeMs - startTimeMs);
+  const retryAfterHeader = upstreamRes.headers?.get?.("retry-after");
+  const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
+  const responseHeaders = {
+    "Content-Type": "application/json",
+    "X-Siprex-Request-Id": requestId,
+    "X-Siprex-Latency-Ms": String(latencyMs)
+  };
+  if (Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0) {
+    responseHeaders["Retry-After"] = String(Math.min(RETRY_AFTER_MAX_SECONDS, parsedRetryAfter));
+  }
+
+  let parsedJson = null;
+  try {
+    parsedJson = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    parsedJson = null;
+  }
+
+  if (!upstreamRes.ok) {
+    const rawMsg = parsedJson?.error?.message || `Upstream returned HTTP ${upstreamRes.status}`;
+    const safeMessage = redactSecrets(rawMsg).slice(0, 300);
+    let errCode = `OPENROUTER_HTTP_${upstreamRes.status}`;
+    let extraErrorFields = {};
+
+    if (upstreamRes.status === 402) {
+      const diag402 = diagnoseOpenRouter402(safeMessage, parsedJson);
+      errCode = diag402.code;
+      extraErrorFields = {
+        requires_credit_top_up: diag402.requiresCreditTopUp,
+        affordable_tokens: diag402.affordableTokens
+      };
+    }
+
+    const telemetry = {
+      type: "openrouter_request",
+      requestId,
+      parallelBatchId,
+      modelId: payload.model,
+      provider: parsedJson?.provider || "openrouter",
+      startTimeIso,
+      endTimeIso: new Date(endTimeMs).toISOString(),
+      startTimeMs,
+      endTimeMs,
+      httpStatus: upstreamRes.status,
+      status: "FAILED",
+      responseTimeMs: latencyMs,
+      errorCode: errCode,
+      tokenUsage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      costUsd: 0
+    };
+    logger(telemetry);
+
+    return {
+      ok: false,
+      statusCode: upstreamRes.status,
+      headers: responseHeaders,
+      body: {
+        request_id: requestId,
+        error: {
+          code: errCode,
+          message: safeMessage,
+          ...extraErrorFields
+        }
+      },
+      telemetry
+    };
+  }
+
+  const content = extractTextContent(parsedJson);
+  if (!content) {
+    const telemetry = {
+      type: "openrouter_request",
+      requestId,
+      parallelBatchId,
+      modelId: payload.model,
+      provider: parsedJson?.provider || "openrouter",
+      startTimeIso,
+      endTimeIso: new Date(endTimeMs).toISOString(),
+      startTimeMs,
+      endTimeMs,
+      httpStatus: 502,
+      status: "FAILED",
+      responseTimeMs: latencyMs,
+      errorCode: "EMPTY_UPSTREAM_CHOICE",
+      tokenUsage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      costUsd: 0
+    };
+    logger(telemetry);
+    return {
+      ok: false,
+      statusCode: 502,
+      headers: responseHeaders,
+      body: {
+        request_id: requestId,
+        error: {
+          code: "EMPTY_UPSTREAM_CHOICE",
+          message: "Upstream response omitted choices[0].message.content"
+        }
+      },
+      telemetry
+    };
+  }
+
+  const usage = parsedJson?.usage || {};
+  const tokenUsage = {
+    prompt_tokens: Number(usage.prompt_tokens || 0),
+    completion_tokens: Number(usage.completion_tokens || 0),
+    total_tokens: Number(usage.total_tokens || 0)
+  };
+  const costUsd = Number(usage.cost || 0);
+  const providerName = parsedJson?.provider || "openrouter";
+
+  const telemetry = {
+    type: "openrouter_request",
+    requestId,
+    parallelBatchId,
+    modelId: parsedJson?.model || payload.model,
+    provider: providerName,
+    startTimeIso,
+    endTimeIso: new Date(endTimeMs).toISOString(),
+    startTimeMs,
+    endTimeMs,
+    httpStatus: 200,
+    status: "SUCCESS",
+    responseTimeMs: latencyMs,
+    errorCode: null,
+    tokenUsage,
+    costUsd
+  };
+  logger(telemetry);
+
+  return {
+    ok: true,
+    statusCode: 200,
+    headers: responseHeaders,
+    body: {
+      request_id: requestId,
+      id: parsedJson?.id || null,
+      model: parsedJson?.model || payload.model,
+      provider: providerName,
+      latency_ms: latencyMs,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content
+          }
+        }
+      ],
+      usage: {
+        ...tokenUsage,
+        cost: costUsd
+      }
+    },
+    telemetry
+  };
+}
+
+export async function handleProxyRequest({
+  headers,
+  body,
+  remoteAddress,
+  config,
+  limiter,
+  fetchFn = fetch,
+  logger = defaultTelemetryLogger,
+  parallelBatchId = null
+}) {
+  const requestId = crypto.randomUUID();
   const authResult = await verifyClientRequest(headers, config);
   if (!authResult.ok) {
     return {
       statusCode: authResult.statusCode,
-      headers: { "Content-Type": "application/json" },
-      body: { error: { code: authResult.code, message: "Authentication failed" } }
+      headers: { "Content-Type": "application/json", "X-Siprex-Request-Id": requestId },
+      body: { request_id: requestId, error: { code: authResult.code, message: "Authentication failed" } }
     };
   }
 
   if (!config.openRouterApiKey) {
     return {
       statusCode: 503,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Siprex-Request-Id": requestId },
       body: {
+        request_id: requestId,
+        error: {
+          code: "OPENROUTER_KEY_NOT_CONFIGURED",
+          message: "Server OpenRouter secret is not configured in environment/Secret Manager"
+        }
+      }
+    };
+  }
+
+  const clientKey = `${authResult.clientId}:${remoteAddress || "unknown"}`;
+  const limitResult = limiter.checkAndConsume(clientKey);
+  if (!limitResult.allowed) {
+    const errCode = limitResult.code === "DAILY_BUDGET_CAP_REACHED"
+      ? "SERVER_DAILY_BUDGET_CAP_REACHED"
+      : limitResult.code;
+    return {
+      statusCode: limitResult.statusCode,
+      headers: {
+        "Content-Type": "application/json",
+        "Retry-After": String(limitResult.retryAfterSeconds),
+        "X-Siprex-Request-Id": requestId
+      },
+      body: {
+        request_id: requestId,
+        error: {
+          code: errCode,
+          message: errCode === "SERVER_DAILY_BUDGET_CAP_REACHED"
+            ? "Server daily spend protection cap reached"
+            : "Request limit reached"
+        }
+      }
+    };
+  }
+
+  const validation = validateChatPayload(body, config);
+  if (!validation.ok) {
+    return {
+      statusCode: 400,
+      headers: { "Content-Type": "application/json", "X-Siprex-Request-Id": requestId },
+      body: { request_id: requestId, error: { code: "BAD_REQUEST", message: validation.error } }
+    };
+  }
+
+  let outcome = await executeUpstreamOpenRouterCall({
+    payload: validation.payload,
+    config,
+    fetchFn,
+    requestId,
+    parallelBatchId,
+    logger
+  });
+
+  // Bounded single adjust ONLY when OpenRouter explicitly states a smaller max_tokens is affordable (>= 512)
+  if (
+    !outcome.ok &&
+    outcome.statusCode === 402 &&
+    outcome.body?.error?.code === "OPENROUTER_MAX_TOKENS_EXCEEDS_CREDITS" &&
+    Number.isFinite(outcome.body?.error?.affordable_tokens) &&
+    outcome.body.error.affordable_tokens >= MIN_AFFORDABLE_TOKENS_FOR_SINGLE_ADJUST &&
+    outcome.body.error.affordable_tokens < validation.payload.max_tokens
+  ) {
+    const adjustedPayload = {
+      ...validation.payload,
+      max_tokens: outcome.body.error.affordable_tokens
+    };
+    outcome = await executeUpstreamOpenRouterCall({
+      payload: adjustedPayload,
+      config,
+      fetchFn,
+      requestId: `${requestId}-adj`,
+      parallelBatchId,
+      logger
+    });
+  }
+
+  if (outcome.ok && outcome.body?.usage?.cost) {
+    limiter.recordUsageCost(outcome.body.usage.cost);
+  }
+
+  return {
+    statusCode: outcome.statusCode,
+    headers: outcome.headers,
+    body: outcome.body,
+    telemetry: outcome.telemetry
+  };
+}
+
+export async function handleParallelChatRequest({
+  headers,
+  body,
+  remoteAddress,
+  config,
+  limiter,
+  fetchFn = fetch,
+  logger = defaultTelemetryLogger
+}) {
+  const batchId = crypto.randomUUID();
+  const authResult = await verifyClientRequest(headers, config);
+  if (!authResult.ok) {
+    return {
+      statusCode: authResult.statusCode,
+      headers: { "Content-Type": "application/json", "X-Siprex-Batch-Id": batchId },
+      body: { batch_id: batchId, error: { code: authResult.code, message: "Authentication failed" } }
+    };
+  }
+
+  if (!config.openRouterApiKey) {
+    return {
+      statusCode: 503,
+      headers: { "Content-Type": "application/json", "X-Siprex-Batch-Id": batchId },
+      body: {
+        batch_id: batchId,
         error: {
           code: "OPENROUTER_KEY_NOT_CONFIGURED",
           message: "Server OpenRouter secret is not configured in environment/Secret Manager"
@@ -203,9 +608,11 @@ export async function handleProxyRequest({ headers, body, remoteAddress, config,
       statusCode: limitResult.statusCode,
       headers: {
         "Content-Type": "application/json",
-        "Retry-After": String(limitResult.retryAfterSeconds)
+        "Retry-After": String(limitResult.retryAfterSeconds),
+        "X-Siprex-Batch-Id": batchId
       },
       body: {
+        batch_id: batchId,
         error: {
           code: limitResult.code,
           message: "Request limit reached"
@@ -214,106 +621,196 @@ export async function handleProxyRequest({ headers, body, remoteAddress, config,
     };
   }
 
-  const validation = validateChatPayload(body, config);
+  const validation = validateChatPayload(body, config, { requireModel: false });
   if (!validation.ok) {
     return {
       statusCode: 400,
-      headers: { "Content-Type": "application/json" },
-      body: { error: { code: "BAD_REQUEST", message: validation.error } }
+      headers: { "Content-Type": "application/json", "X-Siprex-Batch-Id": batchId },
+      body: { batch_id: batchId, error: { code: "BAD_REQUEST", message: validation.error } }
     };
   }
 
-  let upstreamRes;
-  let rawText = "";
-  try {
-    upstreamRes = await fetchFn(OPENROUTER_CHAT_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${config.openRouterApiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://siprex.app",
-        "X-Title": "Siprex Training Assistant"
-      },
-      body: JSON.stringify(validation.payload)
-    });
-    rawText = await upstreamRes.text();
-  } catch {
-    return {
-      statusCode: 502,
-      headers: { "Content-Type": "application/json" },
-      body: { error: { code: "UPSTREAM_UNREACHABLE", message: "Failed to reach OpenRouter upstream" } }
-    };
+  const hydrogenPayload = {
+    ...validation.payload,
+    model: "google/gemini-4-hydrogen",
+    temperature: Number.isFinite(body?.temperature) ? Math.max(0, Math.min(1, Number(body.temperature))) : 0.1
+  };
+  const astraPayload = {
+    model: "openai/gpt-6.3-astra",
+    messages: validation.payload.messages,
+    stream: false,
+    max_tokens: validation.payload.max_tokens
+  };
+
+  let activeConcurrency = 0;
+  let maxObservedConcurrency = 0;
+
+  const runModel = async (payload) => {
+    activeConcurrency += 1;
+    if (activeConcurrency > maxObservedConcurrency) {
+      maxObservedConcurrency = activeConcurrency;
+    }
+    try {
+      const reqId = `${batchId}-${payload.model.split("/").pop()}`;
+      return await executeUpstreamOpenRouterCall({
+        payload,
+        config,
+        fetchFn,
+        requestId: reqId,
+        parallelBatchId: batchId,
+        logger
+      });
+    } finally {
+      activeConcurrency -= 1;
+    }
+  };
+
+  const [hydrogenRes, astraRes] = await Promise.all([
+    runModel(hydrogenPayload),
+    runModel(astraPayload)
+  ]);
+
+  if (hydrogenRes.ok && hydrogenRes.body?.usage?.cost) {
+    limiter.recordUsageCost(hydrogenRes.body.usage.cost);
+  }
+  if (astraRes.ok && astraRes.body?.usage?.cost) {
+    limiter.recordUsageCost(astraRes.body.usage.cost);
   }
 
-  const retryAfterHeader = upstreamRes.headers?.get?.("retry-after");
-  const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
-  const responseHeaders = { "Content-Type": "application/json" };
-  if (Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0) {
-    responseHeaders["Retry-After"] = String(Math.min(RETRY_AFTER_MAX_SECONDS, parsedRetryAfter));
-  }
+  const hLog = hydrogenRes.telemetry;
+  const aLog = astraRes.telemetry;
+  const timestampsOverlapped =
+    Math.max(hLog.startTimeMs, aLog.startTimeMs) < Math.min(hLog.endTimeMs, aLog.endTimeMs);
+  const parallelExecution = maxObservedConcurrency >= 2 || timestampsOverlapped;
 
-  let parsedJson = null;
-  try {
-    parsedJson = rawText ? JSON.parse(rawText) : null;
-  } catch {
-    parsedJson = null;
-  }
+  const proofLog = {
+    type: "parallel_execution_proof",
+    batchId,
+    lines: [
+      `gemini-4-hydrogen: ${hydrogenRes.ok ? "SUCCESS" : "FAILED"}`,
+      `gpt-6.3-astra: ${astraRes.ok ? "SUCCESS" : "FAILED"}`,
+      `parallel_execution: ${parallelExecution}`
+    ],
+    parallel_execution: parallelExecution
+  };
+  logger(proofLog);
 
-  if (!upstreamRes.ok) {
-    const safeMessage =
-      (parsedJson?.error?.message && String(parsedJson.error.message).replace(/sk-or-[a-zA-Z0-9_-]+/g, "[REDACTED]")) ||
-      `Upstream returned HTTP ${upstreamRes.status}`;
-    return {
-      statusCode: upstreamRes.status,
-      headers: responseHeaders,
-      body: {
-        error: {
-          code: `OPENROUTER_HTTP_${upstreamRes.status}`,
-          message: safeMessage.slice(0, 300)
-        }
-      }
-    };
-  }
-
-  const content = parsedJson?.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim()) {
-    return {
-      statusCode: 502,
-      headers: responseHeaders,
-      body: {
-        error: {
-          code: "EMPTY_UPSTREAM_CHOICE",
-          message: "Upstream response omitted choices[0].message.content"
-        }
-      }
-    };
-  }
-
-  const usage = parsedJson?.usage || {};
-  const costUsd = Number(usage.cost || 0);
-  limiter.recordUsageCost(costUsd);
+  const overallStatus = hydrogenRes.ok || astraRes.ok
+    ? 200
+    : (hydrogenRes.statusCode === 402 || astraRes.statusCode === 402 ? 402 : 502);
 
   return {
-    statusCode: 200,
-    headers: responseHeaders,
+    statusCode: overallStatus,
+    headers: { "Content-Type": "application/json", "X-Siprex-Batch-Id": batchId },
     body: {
-      id: parsedJson.id || null,
-      model: parsedJson.model || validation.payload.model,
-      choices: [
-        {
-          index: 0,
-          message: {
-            role: "assistant",
-            content
-          }
-        }
-      ],
-      usage: {
-        prompt_tokens: Number(usage.prompt_tokens || 0),
-        completion_tokens: Number(usage.completion_tokens || 0),
-        total_tokens: Number(usage.total_tokens || 0),
-        cost: costUsd
+      batch_id: batchId,
+      parallel_execution: parallelExecution,
+      proof: proofLog.lines,
+      results: {
+        "google/gemini-4-hydrogen": hydrogenRes.ok
+          ? { ok: true, status: 200, data: hydrogenRes.body, telemetry: hLog }
+          : { ok: false, status: hydrogenRes.statusCode, error: hydrogenRes.body.error, telemetry: hLog },
+        "openai/gpt-6.3-astra": astraRes.ok
+          ? { ok: true, status: 200, data: astraRes.body, telemetry: aLog }
+          : { ok: false, status: astraRes.statusCode, error: astraRes.body.error, telemetry: aLog }
       }
     }
   };
+}
+
+export async function handleCreditsStatusRequest({ headers, config, fetchFn = fetch }) {
+  const authResult = await verifyClientRequest(headers, config);
+  if (!authResult.ok) {
+    return {
+      statusCode: authResult.statusCode,
+      headers: { "Content-Type": "application/json" },
+      body: { ok: false, error: { code: authResult.code, message: "Authentication failed" } }
+    };
+  }
+
+  if (!config.openRouterApiKey) {
+    return {
+      statusCode: 503,
+      headers: { "Content-Type": "application/json" },
+      body: {
+        ok: false,
+        configured: false,
+        keyValid: false,
+        allowedModels: Array.from(ALLOWED_MODELS),
+        error: {
+          code: "OPENROUTER_KEY_NOT_CONFIGURED",
+          message: "OPENROUTER_API_KEY is not configured on backend"
+        }
+      }
+    };
+  }
+
+  try {
+    const res = await fetchFn(OPENROUTER_KEY_INFO_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.openRouterApiKey}`,
+        Accept: "application/json"
+      }
+    });
+    const raw = await res.text();
+    let json = null;
+    try {
+      json = raw ? JSON.parse(raw) : null;
+    } catch {
+      json = null;
+    }
+
+    if (!res.ok) {
+      return {
+        statusCode: res.status,
+        headers: { "Content-Type": "application/json" },
+        body: {
+          ok: false,
+          configured: true,
+          keyValid: res.status !== 401 && res.status !== 403,
+          allowedModels: Array.from(ALLOWED_MODELS),
+          error: {
+            code: `OPENROUTER_HTTP_${res.status}`,
+            message: redactSecrets(json?.error?.message || `HTTP ${res.status}`)
+          }
+        }
+      };
+    }
+
+    const data = json?.data || json || {};
+    const limitRemaining = typeof data.limit_remaining === "number" ? data.limit_remaining : null;
+    const usage = typeof data.usage === "number" ? data.usage : null;
+    const hasCredits = limitRemaining === null ? true : limitRemaining > 0;
+
+    return {
+      statusCode: 200,
+      headers: { "Content-Type": "application/json" },
+      body: {
+        ok: true,
+        configured: true,
+        keyValid: true,
+        hasCredits,
+        limitRemainingUsd: limitRemaining,
+        usageUsd: usage,
+        isFreeTier: Boolean(data.is_free_tier),
+        allowedModels: Array.from(ALLOWED_MODELS)
+      }
+    };
+  } catch (err) {
+    return {
+      statusCode: 502,
+      headers: { "Content-Type": "application/json" },
+      body: {
+        ok: false,
+        configured: true,
+        keyValid: null,
+        allowedModels: Array.from(ALLOWED_MODELS),
+        error: {
+          code: "UPSTREAM_UNREACHABLE",
+          message: redactSecrets(err?.message || "Failed to query OpenRouter key status")
+        }
+      }
+    };
+  }
 }

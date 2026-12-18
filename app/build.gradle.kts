@@ -56,8 +56,6 @@ android {
     }
 
     buildConfigField("String", "OPENROUTER_PROXY_URL", "\"${readSecretValue("OPENROUTER_PROXY_URL")}\"")
-    buildConfigField("String", "OPENAI_API_KEY", "\"${readSecretValue("OPENAI_API_KEY")}\"")
-    buildConfigField("String", "OPENROUTER_GEMINI_HYDROGEN_API_KEY", "\"${readSecretValue("OPENROUTER_GEMINI_HYDROGEN_API_KEY")}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -115,8 +113,6 @@ secrets {
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
   ignoreList.add("OPENROUTER_PROXY_URL")
-  ignoreList.add("OPENAI_API_KEY")
-  ignoreList.add("OPENROUTER_GEMINI_HYDROGEN_API_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
