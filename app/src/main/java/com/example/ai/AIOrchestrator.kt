@@ -231,13 +231,20 @@ class AIOrchestrator(
             try {
                 val primaryResult = primaryClient.solveQuestions(detection, activeQuestionHint)
                 val latency = (System.nanoTime() - startedNs) / 1_000_000L
-                val primaryReport = validator.validateCandidate(detection.questions, primaryResult)
+                val (primaryReport, codeReport) = validator.verifyProgrammingCandidate(detection.questions, primaryResult)
                 if (primaryResult.answers.isNotEmpty() && primaryReport.isValid) {
                     usageTracker.recordCall(ProviderKind.GEMINI_PRIMARY, success = true, latencyMs = latency)
                     markPrimarySucceeded(route == PrimaryHealthState.PROBING)
-                    return primaryResult
+                    val updatedFormatted = primaryResult.formattedSolution?.copy(
+                        verificationReport = codeReport ?: primaryResult.formattedSolution.verificationReport
+                    )
+                    return primaryResult.copy(
+                        formattedSolution = updatedFormatted,
+                        verificationReport = codeReport ?: primaryResult.verificationReport,
+                        verified = true
+                    )
                 }
-                // إذا أعاد Gemini إجابة ناقصة أو مترددة (دون خطأ شبكة)، نشغل التحقق المتوازي لضمان إجابة دقيقة
+                // إذا أعاد Gemini إجابة ناقصة أو لم تجتز فحص الكود (دون خطأ شبكة)، نشغل التحقق المتوازي لضمان إجابة دقيقة
                 Log.w(ORCH_TAG, "Primary result failed local validation (${primaryReport.issues}); escalating to parallel verification")
                 return solveWithParallelOpenRouter(
                     detection = detection,
@@ -347,7 +354,9 @@ class AIOrchestrator(
                     modelUsed = "parallel_verified",
                     escalated = true,
                     verified = true,
-                    usedFallback = true
+                    usedFallback = true,
+                    formattedSolution = outcome.formattedSolution,
+                    verificationReport = outcome.verificationReport
                 )
             }
             is DecisionOutcome.VerificationFailed -> {
@@ -693,11 +702,12 @@ class AIOrchestrator(
         val messages = listOf(
             OpenRouterMessage(
                 role = "system",
-                content = "استخرج نص جميع الأسئلة الظاهرة كاملةً مع الكود والاختيارات بدقة (لا تحل السؤال). أعد JSON فقط بالبنية: hasProgrammingQuestion, isKeyboardOpen, questionId, primaryCategory, needsBetterCapture, questions: [{number, questionText, isManualInput, category, hasDiagramOrTable, isMultiStep}]."
+                content = "استخرج السؤال البرمجي/التعليمي كاملاً مع جميع المكوّنات الظاهرة (لا تحل السؤال): نص السؤال، الأكواد، الصور/المخططات، الجداول، المدخلات والمخرجات، القيود، الأمثلة، اللغة المطلوبة (C/C++/C#/Java/Python/JavaScript/TypeScript/Kotlin/Swift/PHP/Go/Rust)، واكتشف هل المعلومات مكتملة أم ناقصة. " +
+                    "أعد JSON فقط بالبنية: hasProgrammingQuestion, isKeyboardOpen, questionId, primaryCategory, needsBetterCapture, questions: [{number, questionText, isManualInput, category, hasDiagramOrTable, isMultiStep, title, problemStatement, inputFormat, outputFormat, constraints, examples, expectedBehavior, requiredLanguage, codeBlocks, tables, diagramsSummary, isComplete, missingInformation}]."
             ),
             OpenRouterMessage(
                 role = "user",
-                content = "استخرج نص كل سؤال ظاهر على الشاشة مع الكود والاختيارات وإجابة الطالب إن وجدت بصيغة JSON فقط."
+                content = "استخرج البنية الكاملة لكل سؤال برمجة/تعليم ظاهر على الشاشة مع الكود والقيود والجداول واللغة المطلوبة بصيغة JSON فقط."
             )
         )
 
@@ -783,8 +793,13 @@ class AIOrchestrator(
             val formattedQuestions = detection.questions
                 .sortedBy { it.number }
                 .joinToString("\n\n") { q ->
-                    val mode = if (q.isManualInput) "إدخال يدوي/كود" else "اختيار من متعدد أو ناتج مباشر"
-                    "السؤال ${q.number} ($mode):\n${q.questionText}"
+                    val s = q.structured
+                    if (s != null) {
+                        s.toStructuredPromptBlock()
+                    } else {
+                        val mode = if (q.isManualInput) "إدخال يدوي/كود" else "اختيار من متعدد أو ناتج مباشر"
+                        "السؤال ${q.number} ($mode):\n${q.questionText}"
+                    }
                 }
 
             val hintText = if (!activeQuestionHint.isNullOrBlank()) {
@@ -793,7 +808,7 @@ class AIOrchestrator(
             } else {
                 ""
             }
-            return "حل الأسئلة التالية بدقة وتحقق من الناتج والخطوات والحالات الطرفية قبل إعادته بالترتيب:\n\n$formattedQuestions$hintText"
+            return "حل السؤال البرمجي التالي باللغة المطلوبة حصراً بدقة عالية، وتحقق من النحو والمنطق والحالات الطرفية والقيود والتعقيد قبل إرجاع النتيجة بالترتيب:\n\n$formattedQuestions$hintText"
         }
     }
 }

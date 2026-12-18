@@ -31,10 +31,10 @@ class AnswerDecisionEngine(
 
         // حالة نجاح موديل واحد فقط
         if (candidateA != null && candidateB == null) {
-            return validateSingleCandidate(candidateA.parsedResult)
+            return validateSingleCandidate(questions, candidateA.parsedResult)
         }
         if (candidateB != null && candidateA == null) {
-            return validateSingleCandidate(candidateB.parsedResult)
+            return validateSingleCandidate(questions, candidateB.parsedResult)
         }
         if (candidateA == null || candidateB == null) {
             return DecisionOutcome.VerificationFailed("لم تتوفر إجابة من أي نموذج بديل")
@@ -42,14 +42,15 @@ class AnswerDecisionEngine(
 
         val resultA = candidateA.parsedResult
         val resultB = candidateB.parsedResult
-        val reportA = validator.validateCandidate(questions, resultA)
-        val reportB = validator.validateCandidate(questions, resultB)
+        val (reportA, codeRepA) = validator.verifyProgrammingCandidate(questions, resultA)
+        val (reportB, codeRepB) = validator.verifyProgrammingCandidate(questions, resultB)
 
         val agreed = validator.areSemanticallyEquivalent(resultA.answers, resultB.answers)
         if (agreed) {
             // لا نعتمد الاتفاق أعمى: يجب أن يجتاز الفحص فعلياً
             if (reportA.isValid && reportB.isValid) {
                 val chosen = if (reportA.score >= reportB.score) resultA else resultB
+                val chosenCodeRep = if (reportA.score >= reportB.score) codeRepA else codeRepB
                 return DecisionOutcome.VerifiedSingleAnswer(
                     answers = chosen.answers,
                     userAnswerCheck = mergeAnswerCheck(resultA.userAnswerCheck, resultB.userAnswerCheck),
@@ -57,21 +58,32 @@ class AnswerDecisionEngine(
                     isCurrentQuestionAnswered = resultA.isCurrentQuestionAnswered || resultB.isCurrentQuestionAnswered,
                     explanation = chosen.explanation ?: resultB.explanation,
                     agreed = true,
-                    confidenceLabel = "VERIFIED_AGREEMENT"
+                    confidenceLabel = "VERIFIED_AGREEMENT",
+                    formattedSolution = chosen.formattedSolution?.copy(
+                        verificationReport = chosenCodeRep ?: chosen.formattedSolution.verificationReport
+                    ),
+                    verificationReport = chosenCodeRep ?: chosen.verificationReport
                 )
             }
             // كلاهما اتفق لكن التحقق أظهر مشكلة -> محاولة تحقق مستقلة
             val verified = independentVerifier?.verifyDisagreement(questions, resultA, resultB)
-            if (verified != null && validator.validateCandidate(questions, verified).isValid) {
-                return DecisionOutcome.VerifiedSingleAnswer(
-                    answers = verified.answers,
-                    userAnswerCheck = verified.userAnswerCheck,
-                    detectedUserInput = verified.detectedUserInput,
-                    isCurrentQuestionAnswered = verified.isCurrentQuestionAnswered,
-                    explanation = verified.explanation,
-                    agreed = false,
-                    confidenceLabel = "INDEPENDENT_VERIFIER_REPAIRED"
-                )
+            if (verified != null) {
+                val (indReport, indCodeRep) = validator.verifyProgrammingCandidate(questions, verified)
+                if (indReport.isValid) {
+                    return DecisionOutcome.VerifiedSingleAnswer(
+                        answers = verified.answers,
+                        userAnswerCheck = verified.userAnswerCheck,
+                        detectedUserInput = verified.detectedUserInput,
+                        isCurrentQuestionAnswered = verified.isCurrentQuestionAnswered,
+                        explanation = verified.explanation,
+                        agreed = false,
+                        confidenceLabel = "INDEPENDENT_VERIFIER_REPAIRED",
+                        formattedSolution = verified.formattedSolution?.copy(
+                            verificationReport = indCodeRep ?: verified.formattedSolution.verificationReport
+                        ),
+                        verificationReport = indCodeRep ?: verified.verificationReport
+                    )
+                }
             }
             return DecisionOutcome.VerificationFailed("اتفق النموذجان على نتيجة لم تجتز فحص الصحة")
         }
@@ -79,7 +91,7 @@ class AnswerDecisionEngine(
         // حالة الاختلاف: لا اختيار عشوائي! نستدعي التحقق المستقل أولاً ثم نقارن مع الفحص الحتمي
         val independentResult = independentVerifier?.verifyDisagreement(questions, resultA, resultB)
         if (independentResult != null) {
-            val indReport = validator.validateCandidate(questions, independentResult)
+            val (indReport, indCodeRep) = validator.verifyProgrammingCandidate(questions, independentResult)
             if (indReport.isValid) {
                 return DecisionOutcome.VerifiedSingleAnswer(
                     answers = independentResult.answers,
@@ -88,7 +100,11 @@ class AnswerDecisionEngine(
                     isCurrentQuestionAnswered = independentResult.isCurrentQuestionAnswered,
                     explanation = independentResult.explanation,
                     agreed = false,
-                    confidenceLabel = "INDEPENDENT_TIEBREAKER_VERIFIED"
+                    confidenceLabel = "INDEPENDENT_TIEBREAKER_VERIFIED",
+                    formattedSolution = independentResult.formattedSolution?.copy(
+                        verificationReport = indCodeRep ?: independentResult.formattedSolution.verificationReport
+                    ),
+                    verificationReport = indCodeRep ?: independentResult.verificationReport
                 )
             }
         }
@@ -102,7 +118,11 @@ class AnswerDecisionEngine(
                 isCurrentQuestionAnswered = resultA.isCurrentQuestionAnswered,
                 explanation = resultA.explanation,
                 agreed = false,
-                confidenceLabel = "SINGLE_VALID_SURVIVOR"
+                confidenceLabel = "SINGLE_VALID_SURVIVOR",
+                formattedSolution = resultA.formattedSolution?.copy(
+                    verificationReport = codeRepA ?: resultA.formattedSolution.verificationReport
+                ),
+                verificationReport = codeRepA ?: resultA.verificationReport
             )
             reportB.isValid && !reportA.isValid -> DecisionOutcome.VerifiedSingleAnswer(
                 answers = resultB.answers,
@@ -111,7 +131,11 @@ class AnswerDecisionEngine(
                 isCurrentQuestionAnswered = resultB.isCurrentQuestionAnswered,
                 explanation = resultB.explanation,
                 agreed = false,
-                confidenceLabel = "SINGLE_VALID_SURVIVOR"
+                confidenceLabel = "SINGLE_VALID_SURVIVOR",
+                formattedSolution = resultB.formattedSolution?.copy(
+                    verificationReport = codeRepB ?: resultB.formattedSolution.verificationReport
+                ),
+                verificationReport = codeRepB ?: resultB.verificationReport
             )
             else -> DecisionOutcome.VerificationFailed(
                 "تعارضت الإجابتان ولم تتوفر أدلة تحقق كافية للحسم"
@@ -119,8 +143,11 @@ class AnswerDecisionEngine(
         }
     }
 
-    private fun validateSingleCandidate(result: ScreenScanResult): DecisionOutcome {
-        val report = validator.validateCandidate(emptyList(), result)
+    private suspend fun validateSingleCandidate(
+        questions: List<ExtractedQuestion>,
+        result: ScreenScanResult
+    ): DecisionOutcome {
+        val (report, codeRep) = validator.verifyProgrammingCandidate(questions, result)
         return if (report.isValid && result.answers.isNotEmpty()) {
             DecisionOutcome.VerifiedSingleAnswer(
                 answers = result.answers,
@@ -129,7 +156,11 @@ class AnswerDecisionEngine(
                 isCurrentQuestionAnswered = result.isCurrentQuestionAnswered,
                 explanation = result.explanation,
                 agreed = false,
-                confidenceLabel = "SURVIVING_MODEL_VALIDATED"
+                confidenceLabel = "SURVIVING_MODEL_VALIDATED",
+                formattedSolution = result.formattedSolution?.copy(
+                    verificationReport = codeRep ?: result.formattedSolution.verificationReport
+                ),
+                verificationReport = codeRep ?: result.verificationReport
             )
         } else {
             DecisionOutcome.VerificationFailed("الإجابة المتاحة لم تجتز التحقق")

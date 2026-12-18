@@ -81,7 +81,8 @@ data class ExtractedQuestion(
     val category: QuestionCategory = QuestionCategory.UNKNOWN,
     val hasDiagramOrTable: Boolean = false,
     val isMultiStep: Boolean = false,
-    val unreadableReason: String? = null
+    val unreadableReason: String? = null,
+    val structured: StructuredProgrammingQuestion? = null
 )
 
 data class QuickDetectionResult(
@@ -124,7 +125,9 @@ data class ScreenScanResult(
     val modelUsed: String = "",
     val escalated: Boolean = false,
     val verified: Boolean = false,
-    val usedFallback: Boolean = false
+    val usedFallback: Boolean = false,
+    val formattedSolution: FormattedProgrammingSolution? = null,
+    val verificationReport: CodeVerificationReport? = null
 )
 
 /**
@@ -139,7 +142,10 @@ class GeminiTrainingAssistant(
     internal val openRouterProvider: OpenRouterProvider = OpenRouterProvider(),
     internal val usageTracker: AIUsageTracker = AIUsageTracker(),
     internal val questionSessionManager: QuestionSessionManager = QuestionSessionManager(),
-    internal val answerValidator: AnswerValidator = AnswerValidator()
+    internal val answerValidator: AnswerValidator = AnswerValidator(),
+    internal val codeVerifier: CodeSolutionVerifier = CodeSolutionVerifier(),
+    internal val questionAssembler: MultiFrameQuestionAssembler = MultiFrameQuestionAssembler(),
+    internal val ocrFallbackExtractor: OcrTextExtractor? = null
 ) {
 
     // ---------- المرحلة 1: Quick Detect صارم (يرفض المحادثات والكود المعزول) ----------
@@ -204,10 +210,47 @@ class GeminiTrainingAssistant(
                             description = "true إذا احتوى السؤال على رسم بياني أو شكل أو جدول."
                         ),
                         "isMultiStep" to Schema.boolean(
-                            description = "true إذا تطلب السؤال أكثر من خطوة حسابية أو تتبّع برمجي مركّب."
-                        )
+                            description = "true إذا تطلب السؤال أكثر من خطوة حسابية أو تتبّع برمجي مركّب أو كان متعدد الأجزاء."
+                        ),
+                        "title" to Schema.string(description = "عنوان مختصر للسؤال إن وجد.", nullable = true),
+                        "problemStatement" to Schema.string(description = "صياغة واضحة لنص المشكلة المطلوب حلها.", nullable = true),
+                        "inputFormat" to Schema.string(description = "صيغة المدخلات إن ذُكرت.", nullable = true),
+                        "outputFormat" to Schema.string(description = "صيغة المخرجات المطلوبة إن ذُكرت.", nullable = true),
+                        "constraints" to Schema.array(items = Schema.string(), description = "القيود والشروط (مثل n <= 10^5).", nullable = true),
+                        "examples" to Schema.array(
+                            items = Schema.obj(
+                                properties = mapOf(
+                                    "input" to Schema.string(description = "مدخل المثال"),
+                                    "output" to Schema.string(description = "مخرج المثال"),
+                                    "explanation" to Schema.string(description = "توضيح المثال", nullable = true)
+                                ),
+                                optionalProperties = listOf("explanation")
+                            ),
+                            description = "أمثلة الاختبار والمدخلات/المخرجات الظاهرة.",
+                            nullable = true
+                        ),
+                        "expectedBehavior" to Schema.string(description = "السلوك المتوقع من البرنامج أو الدالة.", nullable = true),
+                        "requiredLanguage" to Schema.string(description = "لغة البرمجة المطلوبة تلقائياً: C أو C++ أو C# أو Java أو Python أو JavaScript أو TypeScript أو Kotlin أو Swift أو PHP أو Go أو Rust أو SQL أو HTML/CSS.", nullable = true),
+                        "codeBlocks" to Schema.array(items = Schema.string(), description = "مقاطع الكود الظاهرة بالترتيب.", nullable = true),
+                        "diagramsSummary" to Schema.string(description = "وصف دقيق للصور أو المخططات أو الجداول المرتبطة بالسؤال.", nullable = true),
+                        "isComplete" to Schema.boolean(description = "true إذا اكتمل ظهور السؤال ولا توجد أجزاء مقصوصة.", nullable = true),
+                        "missingInformation" to Schema.array(items = Schema.string(), description = "الأجزاء الناقصة أو المقصوصة إن وجدت.", nullable = true)
                     ),
-                    optionalProperties = listOf("category")
+                    optionalProperties = listOf(
+                        "category",
+                        "title",
+                        "problemStatement",
+                        "inputFormat",
+                        "outputFormat",
+                        "constraints",
+                        "examples",
+                        "expectedBehavior",
+                        "requiredLanguage",
+                        "codeBlocks",
+                        "diagramsSummary",
+                        "isComplete",
+                        "missingInformation"
+                    )
                 )
             )
         ),
@@ -218,12 +261,17 @@ class GeminiTrainingAssistant(
     private val solveSchema = Schema.obj(
         properties = mapOf(
             "traceCheck" to Schema.string(
-                description = "تتبّع وتحقق داخلي دقيق (لا يُعرض): احسب كل خطوة بالترتيب — الرياضيات (الأقواس، الإشارات، الوحدات، التقريب)، البرمجة (المتغيرات، slice 0-based، الأنواع، الحالات الحدية)، الاختيارات (مقارنة كل خيار بالسؤال كاملاً)."
+                description = "تتبّع وتحقق داخلي دقيق (لا يُعرض): تحقق من Syntax وLogic وتوافق اللغة المطلوبة والمدخلات/المخرجات والقيود والحالات الطرفية والتعقيد قبل اعتماد النتيجة."
             ),
             "explanation" to Schema.string(
                 description = "شرح مختصر ومفيد (جملة واحدة قصيرة فقط) لسبب صحة الإجابة، يُستخدم عند الحاجة في تنبيه الخطأ.",
                 nullable = true
             ),
+            "approachIdea" to Schema.string(description = "فكرة الحل الخوارزمية أو البرمجية باختصار.", nullable = true),
+            "briefExplanation" to Schema.string(description = "شرح مختصر لكيفية عمل الكود النهائي.", nullable = true),
+            "timeComplexity" to Schema.string(description = "التعقيد الزمني مثل O(n) أو O(n log n).", nullable = true),
+            "spaceComplexity" to Schema.string(description = "التعقيد المكاني مثل O(1) أو O(n).", nullable = true),
+            "language" to Schema.string(description = "اسم لغة البرمجة المستخدمة في الحل.", nullable = true),
             "hasUncertainInfo" to Schema.boolean(
                 description = "true إذا كان هناك غموض أو معلومة مفقودة أو احتمال عدم يقين في الحل."
             ),
@@ -243,7 +291,7 @@ class GeminiTrainingAssistant(
                     properties = mapOf(
                         "number" to Schema.integer(description = "رقم السؤال (1، 2، 3...)."),
                         "shortAnswer" to Schema.string(
-                            description = "الإجابة النهائية الكاملة والنظيفة بدون رقم الاختيار أو نقطة دمج: مثال \"60\" أو \"3.60\" أو \"Alex_9\" أو \"true\"."
+                            description = "الإجابة النهائية الكاملة والنظيفة بدون رقم الاختيار أو نقطة دمج: مثال \"60\" أو \"3.60\" أو \"Alex_9\" أو الكود النهائي الكامل."
                         ),
                         "isManualInput" to Schema.boolean(
                             description = "true إذا كان السؤال يتطلب إدخالاً يدوياً أو كتابة كود."
@@ -257,7 +305,14 @@ class GeminiTrainingAssistant(
                 )
             )
         ),
-        optionalProperties = listOf("explanation")
+        optionalProperties = listOf(
+            "explanation",
+            "approachIdea",
+            "briefExplanation",
+            "timeComplexity",
+            "spaceComplexity",
+            "language"
+        )
     )
 
     private fun createDetectModel(spec: ModelSpec): GenerativeModel =
@@ -267,9 +322,9 @@ class GeminiTrainingAssistant(
                 text(
                     "مهمتك الوحيدة هي اكتشاف وقراءة الأسئلة التعليمية والبرمجية من الصورة بدقة تامة، **ولا تقم بحلها**.\n" +
                         "1. تحقق إن كانت لوحة المفاتيح مفتوحة (isKeyboardOpen).\n" +
-                        "2. اعتبر hasProgrammingQuestion = true إذا ظهر سؤال واضح ومكتمل (برمجة، رياضيات، جبر، هندسة، فيزياء، كيمياء، أحياء، عربي، إنجليزي، اختيار من متعدد، مخططات أو جداول).\n" +
-                        "3. استخرج نص كل سؤال كاملاً بالترتيب (1، 2، 3...) بما يشمل المعادلات والرموز والوحدات والجداول والأكواد وجميع الاختيارات وإجابة الطالب المحددة أو المكتوبة إن وجدت.\n" +
-                        "4. إذا كان جزء أساسي مقصوصاً أو غير مقروء فاضبط needsBetterCapture = true ولا تخمّن المفقود.\n" +
+                        "2. اعتبر hasProgrammingQuestion = true لأي سؤال برمجة أو تعليمي (نص سؤال، كود، صورة/مخطط، جدول، مدخلات ومخرجات، قيود وشروط، أمثلة اختبار، سؤال طويل متعدد الأجزاء، أو اختيار من متعدد).\n" +
+                        "3. استخرج كل سؤال كاملاً بالترتيب (1، 2، 3...) بما يشمل: problemStatement وinputFormat وoutputFormat وconstraints وexamples وexpectedBehavior وrequiredLanguage (من C/C++/C#/Java/Python/JavaScript/TypeScript/Kotlin/Swift/PHP/Go/Rust وغيرها تلقائياً دون افتراض لغة واحدة) وcodeBlocks وdiagramsSummary.\n" +
+                        "4. إذا كان جزء أساسي مقصوصاً أو ناقصاً فاضبط needsBetterCapture = true و isComplete = false وسجّل الأجزاء الناقصة في missingInformation ولا تخمّن المفقود.\n" +
                         "5. أعطِ questionId ثابتاً وقصيراً يعتمد على محتوى السؤال."
                 )
             },
@@ -288,14 +343,14 @@ class GeminiTrainingAssistant(
             modelName = spec.modelId,
             systemInstruction = content {
                 text(
-                    "أنت محرك حل وتحقق تعليمي وبرمجي فائق الدقة لتطبيق Siprex (مساعد توفاس وسبريكس).\n" +
-                        "1. تستقبل نص السؤال المستخرج بالفعل — احسب الإجابة الدقيقة لكل سؤال بالترتيب (1 ثم 2...).\n" +
+                    "أنت محرك حل وتحقق برمجي وتعليمي فائق الدقة لتطبيق Siprex.\n" +
+                        "1. تستقبل البنية المنظمة للسؤال (المشكلة، المدخلات/المخرجات، القيود، الأمثلة، اللغة المطلوبة، الأكواد والجداول) — التزم باللغة المطلوبة في السؤال ولا تفترض لغة أخرى.\n" +
                         "2. في traceCheck تحقق خطوة بخطوة قبل اعتماد النتيجة:\n" +
-                        "   - البرمجة: تتبّع المتغيرات وslice (0-based) والأنواع والحالات الحدية ودمج النصوص كاملاً (`Alex_9`).\n" +
-                        "   - الرياضيات/الفيزياء/الكيمياء: تحقق من الإشارات والأقواس والوحدات والأعداد العشرية الدقيقة (`3.60`).\n" +
-                        "   - اللغة/النظري/الاختيارات: قارن جميع الخيارات بالسؤال كاملاً وأعد قيمة الإجابة الفعلية فقط بدون رقم الاختيار.\n" +
-                        "   - الإدخال اليدوي/الأكواد: أعد القيمة الكاملة الحساسة لحالة الأحرف وفواصل الأسطر في shortAnswer و copyValue.\n" +
-                        "3. إذا كانت هناك معلومة ناقصة أو عدم يقين فاضبط hasUncertainInfo = true ولا تختلق إجابة.\n" +
+                        "   - صحة Syntax وLogic وتوافق الكود مع المطلوب والمخرجات.\n" +
+                        "   - الحالات الطرفية (Edge Cases) وحدود القيود (Constraints) والكفاءة الزمنية/المكانية.\n" +
+                        "   - أكواد الإدخال اليدوي: أعد الكود النهائي الكامل والنظيف الحساس لحالة الأحرف وفواصل الأسطر في shortAnswer و copyValue.\n" +
+                        "   - عبّئ approachIdea وbriefExplanation وtimeComplexity وspaceComplexity وlanguage عندما يكون السؤال برمجياً.\n" +
+                        "3. إذا كانت هناك معلومة ناقصة أو عدم يقين فاضبط hasUncertainInfo = true ولا تختلق محتوى.\n" +
                         "4. حدد userAnswerCheck بدقة: NONE أو CORRECT أو WRONG أو UNKNOWN (لا ترجع CORRECT دون تأكد)." +
                         WebFundamentalsKnowledge.SYSTEM_RULES
                 )
@@ -315,11 +370,11 @@ class GeminiTrainingAssistant(
             modelName = spec.modelId,
             systemInstruction = content {
                 text(
-                    "مهمتك الوحيدة والفورية: تحقّق إن كانت الشاشة تعرض سؤالاً برمجياً أو تعليمياً أو تدريبياً من أي نوع.\n" +
-                        "- أعد hasProgrammingQuestion = true و hasQuestionPrompt = true فوراً عند وجود أي سؤال برمجة، تتبّع كود، استخراج ناتج، تصحيح خطأ، إكمال كود، اختبار برمجي/تعليمي على منصة ويب أو تطبيق (مثل Tofas وSprix وغيرها)، اختيار من متعدد، رياضيات، أو مهمة برمجية مع خيارات أو حقل إدخال أو زر تحقق/إرسال.\n" +
-                        "- اعتبر وجود عنوان تمرين أو نص مشكلة برمجية أو مقطع كود مصحوباً بسؤال أو خيارات أو حقل كتابة/إجابة سؤالاً مكتملاً وصالحاً (hasQuestionPrompt = true) حتى لو لم ينتهِ بعلامة استفهام.\n" +
-                        "- اضبط hasAnswerAreaOrChoices = true عند وجود اختيارات أو حقل إدخال أو زر إرسال/تحقق.\n" +
-                        "- أعد hasProgrammingQuestion = false و isChatOrMessagingOrFeed = true فقط إذا كانت الشاشة بوضوح تطبيق مراسلة/دردشة، منشوراً اجتماعياً، إشعارات، إعدادات الهاتف، أو شاشة لا تحتوي على أي سؤال أو تمرين.\n" +
+                    "مهمتك الوحيدة والفورية: تحقّق سياقياً إن كانت الشاشة تعرض سؤال برمجة أو تدريباً تعليمياً من أي نوع وبأي لغة برمجة.\n" +
+                        "- اعتمد على الفهم السياقي الشامل وليس كلمات مفتاحية ضيقة.\n" +
+                        "- أعد hasProgrammingQuestion = true و hasQuestionPrompt = true عند وجود أي: نص مسألة برمجية، كود مطلوب تحليله/تصحيحه/إكماله، صور أو مخططات أو جداول مرتبطة بسؤال، مواصفات مدخلات ومخرجات (Input/Output)، قيود وشروط (Constraints)، أمثلة اختبار (Test Cases)، أو سؤال طويل متعدد الأجزاء على أي منصة أو محرر أو PDF أو متصفح.\n" +
+                        "- اضبط hasAnswerAreaOrChoices = true عند وجود اختيارات أو حقل إدخال أو زر إرسال/تحقق/تشغيل.\n" +
+                        "- أعد hasProgrammingQuestion = false و isChatOrMessagingOrFeed = true فقط إذا كانت الشاشة بوضوح محادثة/رسائل، خلاصة اجتماعية، إشعارات، إعدادات الهاتف، أو تطبيقاً عادياً لا يعرض سؤالاً.\n" +
                         "- لا تستخرج النص ولا تحل السؤال."
                 )
             },
@@ -572,34 +627,50 @@ class GeminiTrainingAssistant(
         knownQuestionId: String = ""
     ): QuestionDetectionResult {
         val startedAtNs = System.nanoTime()
-        val prompt = content {
-            image(screenshot)
-            text(
-                "استخرج نص كل سؤال برمجة أو تدريب ظاهر كاملاً بالترتيب مع الكود والاختيارات بدقة. " +
-                    "لا تقم بحل السؤال."
-            )
-        }
-
-        val rawResponse = executeWithRetryAndFallback(
-            maxPrimaryAttempts = 1,
-            baseRetryDelayMs = 300L,
-            primaryTimeoutMs = DETECT_PRIMARY_TIMEOUT_MS,
-            fallbackTimeoutMs = DETECT_FALLBACK_TIMEOUT_MS,
-            primaryCall = {
-                val buf = StringBuilder()
-                primaryDetectModel.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
-                }
-                buf.toString()
-            },
-            fallbackCall = {
-                val buf = StringBuilder()
-                fallbackDetectModel.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
-                }
-                buf.toString()
+        val croppedViewport = ScreenImagePreprocessor.cropContentViewport(screenshot)
+        val rawResponse = try {
+            val ocrHint = try {
+                ocrFallbackExtractor?.extractText(croppedViewport)?.trim().orEmpty()
+            } catch (_: Exception) {
+                ""
             }
-        ).trim()
+            val ocrSuffix = if (ocrHint.isNotEmpty()) {
+                "\nنص OCR مساعد (للاستئناس فقط مع الصورة):\n${ocrHint.take(2500)}"
+            } else {
+                ""
+            }
+            val prompt = content {
+                image(croppedViewport)
+                text(
+                    "استخرج البنية الكاملة لكل سؤال برمجة أو تدريب ظاهر بالترتيب: نص المشكلة، الكود، الجداول، المخططات، المدخلات/المخرجات، القيود، الأمثلة، اللغة المطلوبة تلقائياً، وهل السؤال مكتمل أم مقصوص. لا تقم بحل السؤال.$ocrSuffix"
+                )
+            }
+
+            executeWithRetryAndFallback(
+                maxPrimaryAttempts = 1,
+                baseRetryDelayMs = 300L,
+                primaryTimeoutMs = DETECT_PRIMARY_TIMEOUT_MS,
+                fallbackTimeoutMs = DETECT_FALLBACK_TIMEOUT_MS,
+                primaryCall = {
+                    val buf = StringBuilder()
+                    primaryDetectModel.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
+                    }
+                    buf.toString()
+                },
+                fallbackCall = {
+                    val buf = StringBuilder()
+                    fallbackDetectModel.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { if (it.isNotEmpty()) buf.append(it) }
+                    }
+                    buf.toString()
+                }
+            ).trim()
+        } finally {
+            if (croppedViewport !== screenshot && !croppedViewport.isRecycled) {
+                croppedViewport.recycle()
+            }
+        }
 
         val readMs = (System.nanoTime() - startedAtNs) / 1_000_000L
         val parsed = parseDetectionResponse(rawResponse)
@@ -670,20 +741,6 @@ class GeminiTrainingAssistant(
             )
         }
 
-        val formattedQuestions = detection.questions
-            .sortedBy { it.number }
-            .joinToString("\n\n") { q ->
-                val mode = if (q.isManualInput) "إدخال يدوي/كود" else "اختيار من متعدد أو ناتج مباشر"
-                "السؤال ${q.number} ($mode):\n${q.questionText}"
-            }
-
-        val hintText = if (!activeQuestionHint.isNullOrBlank()) {
-            "\nتلميح السؤال النشط السابق: ($activeQuestionHint). " +
-                "إذا ظهر اختيار/إدخال الطالب فتحقق منه (NONE/CORRECT/WRONG/UNKNOWN)."
-        } else {
-            ""
-        }
-
         val firstQuestion = detection.questions.firstOrNull()
         val category = if (detection.primaryCategory != QuestionCategory.UNKNOWN) {
             detection.primaryCategory
@@ -702,7 +759,7 @@ class GeminiTrainingAssistant(
         var firstTokenMs = 0L
         var usedFallback = false
         var activeModelId = decision.primary.modelId
-        val promptText = "حل الأسئلة التالية بدقة وتحقق من الناتج قبل إعادته بالترتيب:\n\n$formattedQuestions$hintText"
+        val promptText = AIOrchestrator.buildSolvePromptText(detection, activeQuestionHint)
 
         suspend fun streamFrom(model: GenerativeModel): String {
             val buf = StringBuilder()
@@ -808,13 +865,20 @@ class GeminiTrainingAssistant(
             )
         )
 
+        val (_, codeReport) = answerValidator.verifyProgrammingCandidate(detection.questions, parsedResult)
+        val updatedFormatted = parsedResult.formattedSolution?.copy(
+            verificationReport = codeReport ?: parsedResult.formattedSolution.verificationReport
+        )
+
         return parsedResult.copy(
             hasProgrammingQuestion = resolvedHasQuestion,
             userAnswerCheck = verifiedCheck,
             analysisDurationMs = totalMs,
             timeToFirstTokenMs = firstTokenMs,
-            verified = parsedResult.answers.isNotEmpty() && !parsedResult.hasUncertainInfo,
-            escalated = escalated
+            verified = parsedResult.answers.isNotEmpty() && !parsedResult.hasUncertainInfo && (codeReport?.passed != false),
+            escalated = escalated,
+            formattedSolution = updatedFormatted,
+            verificationReport = codeReport
         )
     }
 
@@ -834,7 +898,8 @@ class GeminiTrainingAssistant(
         onAnswerReady: (questionId: String, result: ScreenScanResult) -> Unit,
         onError: (questionId: String, message: String) -> Unit,
         isCurrent: () -> Boolean,
-        onQuestionIdResolved: (provisionalId: String, canonicalId: String) -> Unit = { _, _ -> }
+        onQuestionIdResolved: (provisionalId: String, canonicalId: String) -> Unit = { _, _ -> },
+        onMissingInfo: ((questionId: String, message: String) -> Unit)? = null
     ): ScreenScanResult? {
         if (!isCurrent()) return null
 
@@ -863,8 +928,16 @@ class GeminiTrainingAssistant(
         val detection = readFn(quickDetection.copy(questionId = provisionalId))
         if (!isCurrent()) return null
 
-        if (!detection.readSucceeded || detection.questions.isEmpty()) {
-            onError(provisionalId, detection.errorMessage ?: "تعذّر قراءة نص السؤال بوضوح")
+        val completeness = questionAssembler.evaluateCompleteness(detection)
+        if (!detection.readSucceeded || detection.questions.isEmpty() || !completeness.isComplete) {
+            val missingMsg = completeness.userPromptArabic
+                ?: detection.errorMessage
+                ?: "تعذّر قراءة نص السؤال بوضوح"
+            if (detection.needsBetterCapture || !completeness.isComplete) {
+                (onMissingInfo ?: onError)(provisionalId, missingMsg)
+            } else {
+                onError(provisionalId, missingMsg)
+            }
             return null
         }
 
@@ -882,8 +955,8 @@ class GeminiTrainingAssistant(
         val solved = solveFn(detection.copy(questionId = canonicalId))
         if (!isCurrent()) return null
 
-        if (solved.answers.isEmpty()) {
-            onError(canonicalId, "تعذّر استخراج حل مؤكد لهذا السؤال")
+        if (solved.answers.isEmpty() || solved.hasUncertainInfo) {
+            onError(canonicalId, solved.explanation ?: "تعذّر استخراج حل مؤكد لهذا السؤال")
             return solved
         }
 
@@ -1027,27 +1100,37 @@ class GeminiTrainingAssistant(
                 val hasDiagramOrTable = item.optBoolean("hasDiagramOrTable", false)
                 val isMultiStep = item.optBoolean("isMultiStep", false)
                 if (text.isNotEmpty()) {
-                    extracted.add(
-                        ExtractedQuestion(
-                            number = number,
-                            questionText = text,
-                            isManualInput = isManual,
-                            category = itemCategory,
-                            hasDiagramOrTable = hasDiagramOrTable,
-                            isMultiStep = isMultiStep
-                        )
+                    val baseQ = ExtractedQuestion(
+                        number = number,
+                        questionText = text,
+                        isManualInput = isManual,
+                        category = itemCategory,
+                        hasDiagramOrTable = hasDiagramOrTable,
+                        isMultiStep = isMultiStep
                     )
+                    val structured = ProgrammingQuestionStructurer.fromExtractedQuestion(
+                        question = baseQ,
+                        questionId = rawId,
+                        needsBetterCapture = needsBetterCapture,
+                        structuredJson = item
+                    )
+                    extracted.add(baseQ.copy(structured = structured))
                 }
             }
         }
         val sorted = extracted.sortedBy { it.number }
+        val hasIncompleteStructured = sorted.any { it.structured?.isComplete == false }
+        val effectiveNeedsBetterCapture = needsBetterCapture || hasIncompleteStructured
         val hasQ = json.optBoolean("hasProgrammingQuestion", false) || sorted.isNotEmpty()
-        val readOk = sorted.isNotEmpty() && !needsBetterCapture
+        val readOk = sorted.isNotEmpty() && !effectiveNeedsBetterCapture
         val contentFingerprint = buildContentFingerprint(sorted)
         val resolvedId = contentFingerprint.ifBlank { rawId }
 
+        val firstMissingReason = sorted.firstNotNullOfOrNull { it.structured?.missingInformation?.firstOrNull() }
         val errMsg = when {
-            needsBetterCapture -> "جزء من السؤال غير واضح — يرجى تقريب الشاشة وإعادة الالتقاط"
+            effectiveNeedsBetterCapture -> firstMissingReason
+                ?.let { "السؤال غير مكتمل ($it) — يرجى إظهار باقي السؤال وإعادة الالتقاط" }
+                ?: "جزء من السؤال غير واضح — يرجى تقريب الشاشة وإعادة الالتقاط"
             hasQ && !readOk -> "تعذّر قراءة نص السؤال بوضوح"
             else -> null
         }
@@ -1063,7 +1146,7 @@ class GeminiTrainingAssistant(
             questions = sorted,
             errorMessage = errMsg,
             primaryCategory = primaryCategory,
-            needsBetterCapture = needsBetterCapture
+            needsBetterCapture = effectiveNeedsBetterCapture
         )
     }
 
@@ -1135,16 +1218,51 @@ class GeminiTrainingAssistant(
         val hasUncertainInfo = json.optBoolean("hasUncertainInfo", false)
         val hasQuestion = json.optBoolean("hasProgrammingQuestion", false) || parsed.isNotEmpty()
 
+        val sortedAnswers = parsed.sortedBy { it.number }
+        val approachIdea = json.optString("approachIdea", "").trim().takeIf { it != "null" }.orEmpty()
+        val briefExplanation = json.optString("briefExplanation", "").trim().takeIf { it != "null" }
+            ?: explanation.orEmpty()
+        val timeComplexity = json.optString("timeComplexity", "").trim().takeIf { it != "null" }.orEmpty()
+        val spaceComplexity = json.optString("spaceComplexity", "").trim().takeIf { it != "null" }.orEmpty()
+        val rawLang = json.optString("language", "").trim().takeIf { it != "null" }.orEmpty()
+        val firstCodeAns = sortedAnswers.firstOrNull()?.let { it.copyValue ?: it.codeSnippet ?: it.shortText }.orEmpty()
+        val detectedLang = ProgrammingLanguageDetector.detect(
+            explicitHint = rawLang,
+            text = firstCodeAns,
+            codeBlocks = listOf(firstCodeAns)
+        )
+        val formattedSolution = if (
+            sortedAnswers.isNotEmpty() &&
+            (approachIdea.isNotEmpty() || timeComplexity.isNotEmpty() || sortedAnswers.any { it.isManualInput })
+        ) {
+            FormattedProgrammingSolution(
+                language = detectedLang,
+                approachIdea = approachIdea,
+                finalCode = firstCodeAns,
+                briefExplanation = briefExplanation,
+                timeComplexity = timeComplexity,
+                spaceComplexity = spaceComplexity,
+                verificationReport = CodeVerificationReport(
+                    passed = !hasUncertainInfo,
+                    verificationMode = VerificationMode.ANALYTICAL,
+                    detectedLanguage = detectedLang
+                )
+            )
+        } else {
+            null
+        }
+
         return ScreenScanResult(
             hasProgrammingQuestion = hasQuestion,
             isKeyboardOpen = isKeyboardOpen,
             isCurrentQuestionAnswered = isAnswered || answerCheck == UserAnswerCheck.CORRECT || answerCheck == UserAnswerCheck.WRONG,
             userAnswerCheck = answerCheck,
             detectedUserInput = detectedUserInput,
-            answers = parsed.sortedBy { it.number },
+            answers = sortedAnswers,
             questionFingerprint = fingerprint,
             explanation = explanation,
-            hasUncertainInfo = hasUncertainInfo
+            hasUncertainInfo = hasUncertainInfo,
+            formattedSolution = formattedSolution
         )
     }
 

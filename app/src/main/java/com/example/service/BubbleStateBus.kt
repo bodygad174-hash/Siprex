@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.content.Context
+import com.example.ai.FormattedProgrammingSolution
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -361,11 +362,42 @@ object BubbleStateBus {
     }
 
     /**
+     * تنبيه هادئ يطلب من المستخدم تمرير الشاشة لإظهار الجزء الناقص دون اختلاق حل.
+     */
+    fun showMissingInfoPrompt(questionId: String, message: String) {
+        val promptText = message.trim().ifBlank { "السؤال غير مكتمل — يرجى إظهار الجزء الناقص" }
+        var emitted: BubbleState? = null
+        _state.update { current ->
+            if (!isMatchingActiveQuestion(current.activeQuestionId, questionId)) {
+                return@update current
+            }
+            current.copy(
+                displayMode = BubbleDisplayMode.QUESTION_READING,
+                pipelinePhase = PipelinePhase.READING_CONFIRMED,
+                isQuestionVisible = true,
+                isExpanded = true,
+                activeQuestionId = questionId.ifBlank { current.activeQuestionId },
+                stageMessage = promptText,
+                shortAnswerText = promptText,
+                shortAnswerCode = null,
+                orderedAnswers = emptyList(),
+                isManualInputMode = false,
+                copyPayload = "",
+                connectionStatus = BubbleConnectionStatus.IDLE,
+                lastStatusMessage = promptText,
+                updateTick = current.updateTick + 1
+            ).also { emitted = it }
+        }
+        emitted?.let(::emitStage)
+    }
+
+    /**
      * المرحلة 3: عرض الحل النهائي الكامل بدون اقتطاع مع الحفاظ على ترتيب الأسئلة والنسخ الكامل.
      */
     fun showOrderedAnswers(
         answers: List<OrderedBubbleAnswer>,
-        questionId: String = ""
+        questionId: String = "",
+        formattedSolution: FormattedProgrammingSolution? = null
     ) {
         if (answers.isEmpty()) {
             showError("لم يتم استخراج إجابة مؤكدة", questionId)
@@ -376,42 +408,49 @@ object BubbleStateBus {
         val first = sortedAnswers.first()
         val hasManualInput = sortedAnswers.any { it.isManualInput || !it.codeSnippet.isNullOrBlank() }
 
-        val formattedBody: String
+        val displayWithLabel: String
         val payloadToCopy: String
         val manualMode: Boolean
 
-        if (sortedAnswers.size > 1) {
-            val formattedItems = sortedAnswers.map { ans ->
-                val isCodeOrManual = ans.isManualInput || !ans.codeSnippet.isNullOrBlank()
-                val raw = if (isCodeOrManual) {
-                    ans.copyValue?.takeIf { it.isNotBlank() }
-                        ?: ans.codeSnippet?.takeIf { it.isNotBlank() }
-                        ?: ans.shortText
-                } else {
-                    ans.shortText
-                }
-                val clean = sanitizeAnswerValue(raw, preserveNewlines = isCodeOrManual)
-                "س${ans.number} $clean"
-            }
-            formattedBody = formattedItems.joinToString(" | ")
-            payloadToCopy = formattedBody
-            manualMode = hasManualInput
-        } else if (hasManualInput) {
-            val rawCopy = first.copyValue?.takeIf { it.isNotBlank() }
-                ?: first.codeSnippet?.takeIf { it.isNotBlank() }
-                ?: first.shortText
-            val cleanValue = sanitizeAnswerValue(rawCopy, preserveNewlines = true)
-            formattedBody = "س${first.number} $cleanValue"
-            payloadToCopy = cleanValue
-            manualMode = true
+        if (sortedAnswers.size == 1 && formattedSolution != null && formattedSolution.finalCode.isNotBlank()) {
+            val cleanCode = sanitizeAnswerValue(formattedSolution.finalCode, preserveNewlines = true)
+            displayWithLabel = formattedSolution.toUnifiedArabicResponse()
+            payloadToCopy = cleanCode
+            manualMode = hasManualInput || formattedSolution.finalCode.contains("\n") || formattedSolution.finalCode.contains("{")
         } else {
-            val cleanValue = sanitizeAnswerValue(first.shortText, preserveNewlines = false)
-            formattedBody = "س${first.number} $cleanValue"
-            payloadToCopy = cleanValue
-            manualMode = false
+            val formattedBody: String
+            if (sortedAnswers.size > 1) {
+                val formattedItems = sortedAnswers.map { ans ->
+                    val isCodeOrManual = ans.isManualInput || !ans.codeSnippet.isNullOrBlank()
+                    val raw = if (isCodeOrManual) {
+                        ans.copyValue?.takeIf { it.isNotBlank() }
+                            ?: ans.codeSnippet?.takeIf { it.isNotBlank() }
+                            ?: ans.shortText
+                    } else {
+                        ans.shortText
+                    }
+                    val clean = sanitizeAnswerValue(raw, preserveNewlines = isCodeOrManual)
+                    "س${ans.number} $clean"
+                }
+                formattedBody = formattedItems.joinToString(" | ")
+                payloadToCopy = formattedBody
+                manualMode = hasManualInput
+            } else if (hasManualInput) {
+                val rawCopy = first.copyValue?.takeIf { it.isNotBlank() }
+                    ?: first.codeSnippet?.takeIf { it.isNotBlank() }
+                    ?: first.shortText
+                val cleanValue = sanitizeAnswerValue(rawCopy, preserveNewlines = true)
+                formattedBody = "س${first.number} $cleanValue"
+                payloadToCopy = cleanValue
+                manualMode = true
+            } else {
+                val cleanValue = sanitizeAnswerValue(first.shortText, preserveNewlines = false)
+                formattedBody = "س${first.number} $cleanValue"
+                payloadToCopy = cleanValue
+                manualMode = false
+            }
+            displayWithLabel = "الحل: $formattedBody"
         }
-
-        val displayWithLabel = "الحل: $formattedBody"
 
         var emitted: BubbleState? = null
         _state.update { current ->

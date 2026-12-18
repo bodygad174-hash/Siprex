@@ -18,7 +18,34 @@ data class AnswerValidationReport(
  * - توازن الأقواس وعلامات التنصيص في الحلول البرمجية.
  * - التحقق العددي في المسائل الرياضية ومطابقة الاختيارات عند وجودها.
  */
-class AnswerValidator {
+class AnswerValidator(
+    private val codeVerifier: CodeSolutionVerifier = CodeSolutionVerifier()
+) {
+
+    suspend fun verifyProgrammingCandidate(
+        questions: List<ExtractedQuestion>,
+        candidate: ScreenScanResult
+    ): Pair<AnswerValidationReport, CodeVerificationReport?> {
+        val baseReport = validateCandidate(questions, candidate)
+        val primaryQ = questions.firstOrNull { it.structured != null } ?: questions.firstOrNull()
+        val structured = primaryQ?.structured
+        val primaryAns = candidate.answers.firstOrNull()
+        if (primaryAns == null) {
+            return baseReport to null
+        }
+        val raw = (primaryAns.copyValue ?: primaryAns.codeSnippet ?: primaryAns.shortText).trim()
+        val isCode = primaryAns.isManualInput || !primaryAns.codeSnippet.isNullOrBlank() || looksLikeCode(raw)
+        val codeReport = codeVerifier.verifySolution(structured, raw, isCodeAnswer = isCode)
+        if (!codeReport.passed) {
+            val mergedIssues = (baseReport.issues + codeReport.issues).distinct()
+            return baseReport.copy(
+                isValid = false,
+                score = (baseReport.score - 35).coerceAtLeast(0),
+                issues = mergedIssues
+            ) to codeReport
+        }
+        return baseReport to codeReport
+    }
 
     fun validateCandidate(
         questions: List<ExtractedQuestion>,
@@ -89,12 +116,26 @@ class AnswerValidator {
                     looksLikeCode(cleaned)
 
                 if (isCodeTask && looksLikeCode(cleaned)) {
-                    if (!hasBalancedDelimiters(cleaned)) {
+                    val expectedLang = q.structured?.requiredLanguage ?: ProgrammingLanguage.UNKNOWN
+                    val detectedLang = ProgrammingLanguageDetector.detect(text = "", codeBlocks = listOf(cleaned))
+                        .let { if (it == ProgrammingLanguage.UNKNOWN) expectedLang else it }
+
+                    if (!codeVerifier.hasBalancedDelimitersIgnoringComments(cleaned, detectedLang)) {
                         issues.add("unbalanced_code_delimiters_q${ans.number}")
+                        score -= 35
+                    } else if (detectedLang == ProgrammingLanguage.PYTHON && !codeVerifier.checkPythonIndentation(cleaned)) {
+                        issues.add("invalid_python_indentation_q${ans.number}")
                         score -= 35
                     } else {
                         passed.add("balanced_code_syntax_q${ans.number}")
                         score += 20
+                    }
+
+                    if (expectedLang != ProgrammingLanguage.UNKNOWN &&
+                        !codeVerifier.isLanguageCompatible(expectedLang, detectedLang, cleaned)
+                    ) {
+                        issues.add("language_mismatch_q${ans.number}")
+                        score -= 40
                     }
                 }
 
@@ -113,6 +154,8 @@ class AnswerValidator {
             it.startsWith("blank_answer") ||
                 it.startsWith("uncertain_phrase") ||
                 it.startsWith("unbalanced_code") ||
+                it.startsWith("invalid_python_indentation") ||
+                it.startsWith("language_mismatch") ||
                 it.startsWith("invalid_nan") ||
                 it == "missing_question_numbers" ||
                 it == "empty_answers" ||

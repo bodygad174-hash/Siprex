@@ -53,9 +53,11 @@ class ParallelFallbackManager(
 
         val systemMsg = OpenRouterMessage(
             role = "system",
-            content = "أنت محرك حل برمجي وتعليمي دقيق لتطبيق Siprex. أعد JSON صالحاً فقط بنفس الحقول المطلوبة: " +
-                "traceCheck, explanation, hasUncertainInfo, userAnswerCheck (NONE|CORRECT|WRONG|UNKNOWN), " +
-                "detectedUserInput, isCurrentQuestionAnswered, answers (array of {number, shortAnswer, isManualInput, copyValue})."
+            content = "أنت محرك حل برمجي وتعليمي دقيق لتطبيق Siprex يدعم جميع اللغات (C, C++, C#, Java, Python, JavaScript, TypeScript, Kotlin, Swift, PHP, Go, Rust). " +
+                "تحقق من صحة Syntax وLogic وتوافق اللغة والقيود والحالات الطرفية قبل اعتماد الإجابة. " +
+                "أعد JSON صالحاً فقط بالحقول: traceCheck, explanation, hasUncertainInfo, userAnswerCheck (NONE|CORRECT|WRONG|UNKNOWN), " +
+                "detectedUserInput, isCurrentQuestionAnswered, approachIdea, briefExplanation, timeComplexity, spaceComplexity, language, " +
+                "testExamples ([{input, output}]), answers (array of {number, shortAnswer, isManualInput, copyValue})."
         )
         val userMsg = OpenRouterMessage(role = "user", content = promptText)
 

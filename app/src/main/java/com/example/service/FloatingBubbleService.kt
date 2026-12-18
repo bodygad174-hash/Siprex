@@ -48,8 +48,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.res.ResourcesCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.ai.FormattedProgrammingSolution
 import com.example.ai.GeminiTrainingAssistant
 import com.example.ai.QuestionDetectionResult
+import com.example.ai.QuestionStateDecision
 import com.example.ai.UserAnswerCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -134,6 +136,7 @@ class FloatingBubbleService : Service() {
     private var pipelineGeneration: Long = 0L
     private var cachedDetectionHash: Long = 0L
     private var cachedDetection: QuestionDetectionResult? = null
+    private var previousIncompleteDetection: QuestionDetectionResult? = null
     @Volatile
     private var nextPipelineAllowedAtMs: Long = 0L
 
@@ -763,6 +766,7 @@ class FloatingBubbleService : Service() {
                                                 if (detection.questionId.startsWith("cf_")) {
                                                     completedQuestionIds.add(detection.questionId)
                                                 }
+                                                geminiSolver.questionSessionManager.markCompleted(detectedId, detection.questionId)
                                                 clearQuestionLock()
                                                 BubbleStateBus.markQuestionCompleted(detectedId)
                                             } else {
@@ -853,7 +857,7 @@ class FloatingBubbleService : Service() {
                                 val solved = geminiSolver.runThreeStagePipeline(
                                     quickDetection = quickDetect.copy(questionId = detectedId),
                                     readFn = { quick ->
-                                        // إعادة استخدام قراءة السؤال لنفس الإطار بدلاً من إعادة إرسال الصورة
+                                        // إعادة استخدام قراءة السؤال لنفس الإطار أو تجميع الأجزاء الطويلة بدون تكرار
                                         val cached = cachedDetection
                                         if (cached != null && cachedDetectionHash == currentHash && cached.readSucceeded) {
                                             cached.copy(questionId = quick.questionId, detectDurationMs = 0L)
@@ -862,11 +866,21 @@ class FloatingBubbleService : Service() {
                                                 screenshot = readBitmapCopy,
                                                 knownQuestionId = ""
                                             )
-                                            if (fresh.readSucceeded && fresh.hasProgrammingQuestion) {
-                                                cachedDetectionHash = currentHash
-                                                cachedDetection = fresh
+                                            val assembled = geminiSolver.questionAssembler.assemble(
+                                                previous = previousIncompleteDetection,
+                                                incoming = fresh
+                                            )
+                                            if (!assembled.completeness.isComplete) {
+                                                previousIncompleteDetection = assembled.detection
+                                            } else {
+                                                previousIncompleteDetection = null
                                             }
-                                            fresh
+                                            val assembledDetection = assembled.detection
+                                            if (assembledDetection.readSucceeded && assembledDetection.hasProgrammingQuestion) {
+                                                cachedDetectionHash = currentHash
+                                                cachedDetection = assembledDetection
+                                            }
+                                            assembledDetection
                                         }
                                     },
                                     onQuestionIdResolved = { provisionalId, canonicalId ->
@@ -875,11 +889,23 @@ class FloatingBubbleService : Service() {
                                         }
                                     },
                                     solveFn = { detection ->
-                                        // المرحلة 3: نص فقط بدون إعادة إرسال الصورة إلى Gemini
-                                        geminiSolver.solveExtractedQuestions(
-                                            detection = detection,
-                                            activeQuestionHint = activeHint
+                                        // المرحلة 3: التحقق من عدم تكرار نفس بصمة المحتوى ثم الحل نصياً بدون إعادة إرسال الصورة
+                                        val contentFp = detection.questions.firstOrNull()?.structured?.contentFingerprint
+                                            ?.ifBlank { detection.questionId }
+                                            ?: detection.questionId
+                                        val stateDecision = geminiSolver.questionSessionManager.evaluateIncomingQuestion(
+                                            questionId = detection.questionId,
+                                            contentFingerprint = contentFp,
+                                            isComplete = true
                                         )
+                                        if (stateDecision is QuestionStateDecision.SkipDuplicateOrCompleted && stateDecision.cachedResult != null) {
+                                            stateDecision.cachedResult
+                                        } else {
+                                            geminiSolver.solveExtractedQuestions(
+                                                detection = detection,
+                                                activeQuestionHint = activeHint
+                                            )
+                                        }
                                     },
                                     onDetected = { qId ->
                                         if (generation == pipelineGeneration && qId != dismissedFingerprint) {
@@ -899,6 +925,13 @@ class FloatingBubbleService : Service() {
                                             BubbleStateBus.showSolving(qId)
                                         }
                                     },
+                                    onMissingInfo = { qId, message ->
+                                        if (generation == pipelineGeneration) {
+                                            Log.i(TAG, "Question incomplete ($qId): $message")
+                                            BubbleStateBus.setDiagnosticStatus(message)
+                                            BubbleStateBus.showMissingInfoPrompt(qId, message)
+                                        }
+                                    },
                                     onAnswerReady = { qId, result ->
                                         if (generation != pipelineGeneration) return@runThreeStagePipeline
                                         solveMs = result.analysisDurationMs
@@ -908,8 +941,8 @@ class FloatingBubbleService : Service() {
                                         } else if (qId == dismissedFingerprint && result.userAnswerCheck != UserAnswerCheck.WRONG) {
                                             BubbleStateBus.hideAndMonitorAnswer(qId)
                                         } else {
-                                            // الخطوة 3: الظهور الثاني — عرض الحل الكامل
-                                            lockAndShowAnswer(qId, result.answers)
+                                            // الخطوة 3: الظهور الثاني — عرض الحل النهائي الكامل والمنظّم
+                                            lockAndShowAnswer(qId, result.answers, result.formattedSolution)
                                         }
                                         val displayMs = (System.currentTimeMillis() - displayStartMs).coerceAtLeast(0L)
                                         val readMs = cachedDetection?.takeIf { cachedDetectionHash == currentHash }?.detectDurationMs ?: 0L
@@ -921,6 +954,7 @@ class FloatingBubbleService : Service() {
                                     onError = { qId, message ->
                                         if (generation == pipelineGeneration) {
                                             Log.w(TAG, "Pipeline silent error for $qId: $message")
+                                            geminiSolver.questionSessionManager.markFailed(qId)
                                             BubbleStateBus.setDiagnosticStatus(message)
                                             if (lockedQuestionFingerprint.isEmpty()) {
                                                 BubbleStateBus.hideForNoQuestion()
@@ -1160,16 +1194,24 @@ class FloatingBubbleService : Service() {
         }
     }
 
-    private fun lockAndShowAnswer(questionId: String, answers: List<OrderedBubbleAnswer>) {
-        BubbleStateBus.showOrderedAnswers(answers, questionId)
+    private fun lockAndShowAnswer(
+        questionId: String,
+        answers: List<OrderedBubbleAnswer>,
+        formattedSolution: FormattedProgrammingSolution? = null
+    ) {
+        BubbleStateBus.showOrderedAnswers(answers, questionId, formattedSolution)
         val shownState = BubbleStateBus.state.value
         lockedQuestionFingerprint = questionId
         lastQuestionFingerprint = questionId
         lockedAnswerCount = answers.size
-        lockedExpectedDisplay = shownState.shortAnswerText
-            .removePrefix("الحل: ")
-            .removePrefix("نسخ: ")
-            .trim()
+        lockedExpectedDisplay = if (formattedSolution != null && formattedSolution.finalCode.isNotBlank()) {
+            shownState.copyPayload.ifBlank { formattedSolution.finalCode.trim() }
+        } else {
+            shownState.shortAnswerText
+                .removePrefix("الحل: ")
+                .removePrefix("نسخ: ")
+                .trim()
+        }
         lockedCopyPayload = shownState.copyPayload
         lockedIsManualInput = shownState.isManualInputMode
         lockedWrongAttemptKey = ""
@@ -1216,7 +1258,9 @@ class FloatingBubbleService : Service() {
         pendingWrongAttemptKey = ""
         cachedDetectionHash = 0L
         cachedDetection = null
+        previousIncompleteDetection = null
         consecutiveNonQuestionFrames = 0
+        geminiSolver.questionSessionManager.clearActiveQuestion()
     }
 
     @SuppressLint("ClickableViewAccessibility")

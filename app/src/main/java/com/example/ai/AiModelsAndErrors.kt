@@ -317,11 +317,39 @@ class AIUsageTracker(
     }
 }
 
+enum class QuestionLifecycleState {
+    IDLE,
+    COLLECTING_PARTS,
+    AWAITING_MISSING_INFO,
+    SOLVING,
+    VERIFIED_READY,
+    COMPLETED,
+    FAILED
+}
+
+enum class SessionTransitionPolicy {
+    CANCEL_SUPERSEDED,
+    BLOCK_UNTIL_HANDLED
+}
+
+sealed class QuestionStateDecision {
+    data object ProceedNewQuestion : QuestionStateDecision()
+    data object ReprocessContentChanged : QuestionStateDecision()
+    data class SkipDuplicateOrCompleted(val cachedResult: ScreenScanResult? = null) : QuestionStateDecision()
+    data class AwaitMissingInformation(val reason: String) : QuestionStateDecision()
+    data class BlockedByPreviousQuestion(val activeQuestionId: String) : QuestionStateDecision()
+}
+
 /**
- * مدير جلسة الأسئلة والذاكرة المؤقتة (LRU) لمنع تكرار حل نفس السؤال أو استنزاف الحصة على إطارات مكررة.
+ * مدير حالة الأسئلة والجلسة (Question State Manager):
+ * - يمنع تكرار السؤال نفسه عبر Question ID + Content Fingerprint.
+ * - يمنع خلط الأسئلة المختلفة أو عرض إجابة قديمة.
+ * - يسمح بإعادة معالجة السؤال فقط إذا تغير محتواه فعلاً.
+ * - يدعم سياسة الانتقال بين الأسئلة ومنع بدء حل جديد قبل التعامل مع السابق عند تفعيل الحماية.
  */
 class QuestionSessionManager(
-    private val maxCacheEntries: Int = 32
+    private val maxCacheEntries: Int = 32,
+    private val transitionPolicy: SessionTransitionPolicy = SessionTransitionPolicy.CANCEL_SUPERSEDED
 ) {
     private val lock = Any()
     private val cache = object : LinkedHashMap<String, ScreenScanResult>(maxCacheEntries, 0.75f, true) {
@@ -329,16 +357,109 @@ class QuestionSessionManager(
             return size > maxCacheEntries
         }
     }
+    private val fingerprintsById = mutableMapOf<String, String>()
+    private val completedFingerprints = mutableSetOf<String>()
     private var activeCanonicalId: String = ""
+    private var activeFingerprint: String = ""
+    private var activeState: QuestionLifecycleState = QuestionLifecycleState.IDLE
 
     fun startOrUpdateActiveQuestion(questionId: String) {
         if (questionId.isBlank()) return
         synchronized(lock) {
             activeCanonicalId = questionId
+            if (activeState == QuestionLifecycleState.IDLE) {
+                activeState = QuestionLifecycleState.SOLVING
+            }
         }
     }
 
+    fun evaluateIncomingQuestion(
+        questionId: String,
+        contentFingerprint: String,
+        isComplete: Boolean,
+        missingReason: String = ""
+    ): QuestionStateDecision = synchronized(lock) {
+        val effectiveId = questionId.ifBlank { contentFingerprint }
+        val effectiveFp = contentFingerprint.ifBlank { effectiveId }
+
+        if (effectiveFp.isNotBlank() && effectiveFp in completedFingerprints) {
+            return QuestionStateDecision.SkipDuplicateOrCompleted(cache[effectiveFp] ?: cache[effectiveId])
+        }
+
+        if (activeCanonicalId.isNotBlank() &&
+            effectiveId != activeCanonicalId &&
+            transitionPolicy == SessionTransitionPolicy.BLOCK_UNTIL_HANDLED &&
+            (activeState == QuestionLifecycleState.SOLVING || activeState == QuestionLifecycleState.COLLECTING_PARTS)
+        ) {
+            return QuestionStateDecision.BlockedByPreviousQuestion(activeCanonicalId)
+        }
+
+        if (!isComplete) {
+            activeCanonicalId = effectiveId
+            activeFingerprint = effectiveFp
+            activeState = QuestionLifecycleState.AWAITING_MISSING_INFO
+            return QuestionStateDecision.AwaitMissingInformation(
+                missingReason.ifBlank { "معلومات السؤال غير مكتملة" }
+            )
+        }
+
+        val previousFpForId = fingerprintsById[effectiveId]
+        val isSameActive = effectiveId == activeCanonicalId && effectiveFp == activeFingerprint
+
+        if (isSameActive && (activeState == QuestionLifecycleState.SOLVING || activeState == QuestionLifecycleState.VERIFIED_READY)) {
+            return QuestionStateDecision.SkipDuplicateOrCompleted(cache[effectiveFp] ?: cache[effectiveId])
+        }
+
+        if (previousFpForId != null && previousFpForId == effectiveFp) {
+            val cached = cache[effectiveFp] ?: cache[effectiveId]
+            if (cached != null || activeState == QuestionLifecycleState.COMPLETED) {
+                return QuestionStateDecision.SkipDuplicateOrCompleted(cached)
+            }
+        }
+
+        val contentActuallyChanged = previousFpForId != null && previousFpForId != effectiveFp
+        activeCanonicalId = effectiveId
+        activeFingerprint = effectiveFp
+        fingerprintsById[effectiveId] = effectiveFp
+        activeState = QuestionLifecycleState.SOLVING
+
+        return if (contentActuallyChanged) {
+            QuestionStateDecision.ReprocessContentChanged
+        } else {
+            QuestionStateDecision.ProceedNewQuestion
+        }
+    }
+
+    fun markCompleted(questionId: String, contentFingerprint: String = "") {
+        synchronized(lock) {
+            if (contentFingerprint.isNotBlank()) {
+                completedFingerprints.add(contentFingerprint)
+            }
+            if (questionId.isNotBlank()) {
+                fingerprintsById[questionId]?.let { completedFingerprints.add(it) }
+                if (questionId.startsWith("cf_")) {
+                    completedFingerprints.add(questionId)
+                }
+            }
+            if (activeCanonicalId == questionId || questionId.isBlank()) {
+                activeState = QuestionLifecycleState.COMPLETED
+            }
+        }
+    }
+
+    fun markFailed(questionId: String = "") {
+        synchronized(lock) {
+            if (questionId.isBlank() || activeCanonicalId == questionId) {
+                activeState = QuestionLifecycleState.FAILED
+            }
+        }
+    }
+
+    fun currentLifecycleState(): QuestionLifecycleState = synchronized(lock) { activeState }
+
     fun activeQuestionId(): String = synchronized(lock) { activeCanonicalId }
+
+    fun activeContentFingerprint(): String = synchronized(lock) { activeFingerprint }
 
     fun getCachedSolution(canonicalQuestionId: String): ScreenScanResult? {
         if (canonicalQuestionId.isBlank()) return null
@@ -351,19 +472,31 @@ class QuestionSessionManager(
         if (canonicalQuestionId.isBlank() || result.answers.isEmpty()) return
         synchronized(lock) {
             cache[canonicalQuestionId] = result
+            if (result.questionFingerprint.isNotBlank()) {
+                cache[result.questionFingerprint] = result
+            }
+            if (activeCanonicalId == canonicalQuestionId || canonicalQuestionId == activeFingerprint) {
+                activeState = QuestionLifecycleState.VERIFIED_READY
+            }
         }
     }
 
     fun clearActiveQuestion() {
         synchronized(lock) {
             activeCanonicalId = ""
+            activeFingerprint = ""
+            activeState = QuestionLifecycleState.IDLE
         }
     }
 
     fun clearAll() {
         synchronized(lock) {
             cache.clear()
+            fingerprintsById.clear()
+            completedFingerprints.clear()
             activeCanonicalId = ""
+            activeFingerprint = ""
+            activeState = QuestionLifecycleState.IDLE
         }
     }
 }
@@ -379,7 +512,9 @@ sealed class DecisionOutcome {
         val isCurrentQuestionAnswered: Boolean,
         val explanation: String?,
         val agreed: Boolean,
-        val confidenceLabel: String
+        val confidenceLabel: String,
+        val formattedSolution: FormattedProgrammingSolution? = null,
+        val verificationReport: CodeVerificationReport? = null
     ) : DecisionOutcome()
 
     data class VerificationFailed(
