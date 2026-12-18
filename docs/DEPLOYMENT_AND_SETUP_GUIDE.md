@@ -48,7 +48,7 @@ This guide explains step by step how an owner with **zero paid accounts or billi
 ## Section E — Configure Durable Objects SQLite & Worker (`wrangler.toml`)
 The repository already includes `/backend/wrangler.toml` preconfigured for Free Tier SQLite Durable Objects:
 - `main = "src/worker.mjs"`
-- `compatibility_date = "2025-09-01"`
+- `compatibility_date = "2025-10-01"`
 - `[[durable_objects.bindings]]` -> `SIPREX_LEDGER` (`SiprexLedgerDO`)
 - `[[migrations]]` -> `new_sqlite_classes = ["SiprexLedgerDO"]`
 - Zero-cost policy vars already locked:
@@ -89,18 +89,18 @@ npm test
 npx wrangler deploy
 ```
 Wrangler outputs your public zero-cost HTTPS URL, for example:
-`https://siprex-zero-cost-worker.<your-subdomain>.workers.dev`
+`https://siprex-zero-cost-ai.<your-subdomain>.workers.dev`
 
 Verify `/health`:
 ```bash
-curl https://siprex-zero-cost-worker.<your-subdomain>.workers.dev/health
+curl https://siprex-zero-cost-ai.<your-subdomain>.workers.dev/health
 ```
 Expected JSON: `{"ok":true,"service":"siprex-zero-cost-worker","freeOnly":true,"paidFallbackAllowed":false,"billingEnabled":false,"policyViolation":false}`.
 
 ---
 
 ## Section H — Connect the Android App to the Backend
-1. **Option 1 (Build-time default for all users):** In AI Studio **Secrets Panel** (or build env), set `OPENROUTER_PROXY_URL` to your Worker URL (`https://siprex-zero-cost-worker.<your-subdomain>.workers.dev`). **Never** put `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OWNER_ADMIN_TOKEN` into `.env`, `BuildConfig`, or Kotlin!
+1. **Option 1 (Build-time default for all users):** In AI Studio **Secrets Panel** (or build env), set `OPENROUTER_PROXY_URL` to your Worker URL (`https://siprex-zero-cost-ai.<your-subdomain>.workers.dev`). **Never** put `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OWNER_ADMIN_TOKEN` into `.env`, `BuildConfig`, or Kotlin!
 2. **Option 2 (Runtime inside the app):** Open the **AI Status & Quota** tab (`الذكاء والحصة`), paste your Worker URL into **عنوان الخادم الخلفي (Backend URL)**, and tap **حفظ العنوان** -> **تحديث الكتالوج**.
 
 ---
