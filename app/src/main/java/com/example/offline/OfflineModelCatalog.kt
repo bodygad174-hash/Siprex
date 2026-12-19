@@ -14,47 +14,55 @@ data class OfflineGgufModelSpec(
     val minRecommendedRamMb: Long,
     val minFreeDiskMb: Long,
     val defaultContextLength: Int,
-    val supportedLanguagesSummary: String
-)
+    val supportedLanguagesSummary: String,
+    val isBundled: Boolean = false,
+    val assetPath: String? = null
+) {
+    /**
+     * Conservative mobile RAM estimate: quantized model weights + KV cache + compute scratch buffer.
+     */
+    fun estimateRequiredRamMb(contextLength: Int): Long {
+        val weightsMb = expectedSizeBytes / (1024L * 1024L)
+        val kvPer1024CtxMb = when (id) {
+            OfflineModelCatalog.BUNDLED_QWEN3_0_6B_ID -> 112L
+            else -> 128L
+        }
+        val kvMb = ((contextLength.coerceAtLeast(256) + 1023) / 1024) * kvPer1024CtxMb
+        val overheadMb = if (isBundled) 260L else 320L
+        return weightsMb + kvMb + overheadMb
+    }
+}
 
 object OfflineModelCatalog {
-    const val QWEN_1_5B_ID = "qwen2.5-coder-1.5b-instruct-q4_k_m"
-    const val QWEN_3B_ID = "qwen2.5-coder-3b-instruct-q4_k_m"
+    const val BUNDLED_QWEN3_0_6B_ID = "qwen3-0.6b-ud-iq3_xxs"
+    const val BUNDLED_MODEL_ID = BUNDLED_QWEN3_0_6B_ID
+    const val BUNDLED_ASSET_PATH = "models/qwen3-0.6b-ud-iq3_xxs.gguf"
 
-    val models: List<OfflineGgufModelSpec> = listOf(
-        OfflineGgufModelSpec(
-            id = QWEN_1_5B_ID,
-            displayName = "Qwen 2.5 Coder 1.5B (Q4_K_M)",
-            family = "Qwen2.5-Coder",
-            quantization = "Q4_K_M",
-            huggingFaceRepo = "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF",
-            fileName = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
-            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
-            expectedSizeBytes = 1_117_320_736L,
-            sha256 = "f530705d447660a4336c329981af164b471b60b974b1d808d57e8ec9fe23b239",
-            license = "Apache-2.0",
-            minRecommendedRamMb = 3_500L,
-            minFreeDiskMb = 1_350L,
-            defaultContextLength = 4096,
-            supportedLanguagesSummary = "Python, C, C++, C#, Java, Kotlin, JS, TS, SQL, Bash, Go, Rust, 22+ languages"
-        ),
-        OfflineGgufModelSpec(
-            id = QWEN_3B_ID,
-            displayName = "Qwen 2.5 Coder 3B (Q4_K_M)",
-            family = "Qwen2.5-Coder",
-            quantization = "Q4_K_M",
-            huggingFaceRepo = "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
-            fileName = "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
-            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf",
-            expectedSizeBytes = 2_104_920_000L,
-            sha256 = "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7",
-            license = "qwen-research",
-            minRecommendedRamMb = 5_500L,
-            minFreeDiskMb = 2_450L,
-            defaultContextLength = 4096,
-            supportedLanguagesSummary = "Higher reasoning & complex multi-step code generation (6GB+ RAM recommended)"
-        )
+    // Exact pinned llama.cpp source revision compiled into libsiprex_llama.so
+    const val LLAMA_CPP_TAG = "v1.2.0"
+    const val LLAMA_CPP_COMMIT = "7b923e60af99239b876f33c192b736623ab573cf"
+
+    // Verified directly from HuggingFace Hub API, ModelScope API, and local SHA-256 on 2026-12-18
+    val bundledModel: OfflineGgufModelSpec = OfflineGgufModelSpec(
+        id = BUNDLED_QWEN3_0_6B_ID,
+        displayName = "Qwen3 0.6B (UD-IQ3_XXS)",
+        family = "Qwen3",
+        quantization = "UD-IQ3_XXS",
+        huggingFaceRepo = "unsloth/Qwen3-0.6B-GGUF",
+        fileName = "qwen3-0.6b-ud-iq3_xxs.gguf",
+        downloadUrl = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-UD-IQ3_XXS.gguf",
+        expectedSizeBytes = 282_088_128L,
+        sha256 = "0ed6dab036349ba8198324c70002a15397e8bdeb06748eee5c631f872e1eaf2f",
+        license = "Apache-2.0",
+        minRecommendedRamMb = 1_800L,
+        minFreeDiskMb = 400L,
+        defaultContextLength = 1024,
+        supportedLanguagesSummary = "مدمج داخل التطبيق • العربية والإنجليزية وأسئلة البرمجة الأساسية بدون تحميل إضافي",
+        isBundled = true,
+        assetPath = BUNDLED_ASSET_PATH
     )
+
+    val models: List<OfflineGgufModelSpec> = listOf(bundledModel)
 
     fun findById(id: String): OfflineGgufModelSpec? = models.firstOrNull { it.id == id }
 }

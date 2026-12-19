@@ -52,7 +52,8 @@ class AIOrchestrator(
         RoutingMode.ZERO_COST_SMART_SINGLE
     } else {
         RoutingMode.LEGACY_PARALLEL
-    }
+    },
+    private val networkAvailabilityProvider: () -> Boolean = { true }
 ) {
     private val healthLock = Any()
     private var currentHealthState: PrimaryHealthState = PrimaryHealthState.HEALTHY
@@ -1095,7 +1096,25 @@ class AIOrchestrator(
         val taskReq = inferTaskRequirements(detection, prompt, multimodalImageDataUrl)
 
         if (mode == AiOperationMode.OFFLINE_ONLY) {
-            return solveViaOfflineProvider(detection, prompt, startedNs, reason = "وضع الذكاء المحلي مفعّل")
+            return solveViaOfflineProvider(detection, prompt, startedNs, reason = "وضع الذكاء المحلي مفعّل", requiresImage = taskReq.requiresImage)
+        }
+
+        // Skip all unnecessary network calls when device has no internet connection
+        if (!networkAvailabilityProvider()) {
+            if (mode == AiOperationMode.CLOUD_FREE_ONLY) {
+                throw OpenRouterHttpException(
+                    statusCode = 503,
+                    errorCode = "NO_INTERNET_CLOUD_ONLY",
+                    message = "لا يوجد اتصال بالإنترنت والوضع الحالي محصور بالسحابة المجانية."
+                )
+            }
+            return solveViaOfflineProvider(
+                detection = detection,
+                prompt = prompt,
+                startedNs = startedNs,
+                reason = "لا يوجد اتصال بالإنترنت — تم التحويل تلقائياً إلى النموذج المحلي المدمج",
+                requiresImage = taskReq.requiresImage
+            )
         }
 
         // 1) Backend-enforced Zero-Cost Cloud Routing (preferred public multi-user path)
@@ -1123,7 +1142,7 @@ class AIOrchestrator(
             cloudResp.quotaSnapshot?.let { snap ->
                 _status.update { it.copy(quotaSnapshot = snap) }
             }
-            if (cloudResp.ok) {
+            if (cloudResp.ok && cloudResp.priceVerifiedZero) {
                 val parsed = parseSolveFn(cloudResp.content, detection.questionId)
                 val (report, codeReport) = validator.verifyProgrammingCandidate(detection.questions, parsed)
                 if (parsed.answers.isNotEmpty() && report.isValid) {
@@ -1223,7 +1242,8 @@ class AIOrchestrator(
             detection = detection,
             prompt = prompt,
             startedNs = startedNs,
-            reason = "تعذر الاتصال بالسحابة المجانية أو استُنفدت الحصة — تم التحويل إلى الذكاء المحلي"
+            reason = "تعذر الاتصال بالسحابة المجانية أو استُنفدت الحصة — تم التحويل إلى الذكاء المحلي",
+            requiresImage = taskReq.requiresImage
         )
     }
 
@@ -1305,15 +1325,23 @@ class AIOrchestrator(
         detection: QuestionDetectionResult,
         prompt: String,
         startedNs: Long,
-        reason: String
+        reason: String,
+        requiresImage: Boolean = false
     ): ScreenScanResult {
+        if (requiresImage) {
+            throw OpenRouterHttpException(
+                statusCode = 422,
+                errorCode = "OFFLINE_MODALITY_UNSUPPORTED",
+                message = "هذا الطلب يتضمن صورة/رؤية حاسوبية ولا يدعمه النموذج المحلي النصي (Qwen3-0.6B). اتصل بالإنترنت لاستخدام المزود السحابي أو أرسل نص السؤال."
+            )
+        }
         val local = offlineProvider
             ?: throw OpenRouterHttpException(503, null, "OFFLINE_UNAVAILABLE", "المحرك المحلي غير متاح")
         val models = runCatching { local.getAvailableModels(false) }.getOrDefault(emptyList())
         val selected = models.firstOrNull { it.available } ?: models.firstOrNull()
         val resp = local.generateResponse(
             ProviderCompletionRequest(
-                modelId = selected?.id ?: "qwen2.5-coder-1.5b-instruct-q4_k_m",
+                modelId = selected?.id ?: com.example.offline.OfflineModelCatalog.BUNDLED_MODEL_ID,
                 messages = listOf(OpenRouterMessage("user", prompt)),
                 maxTokens = 768,
                 temperature = 0.1,

@@ -9,7 +9,7 @@ This guide explains step by step how an owner with **zero paid accounts or billi
 2. **Cloudflare Durable Objects SQLite Free ($0/month):** Runs `SiprexLedgerDO` inside the same Worker for atomic, zero-race daily user quotas (20 normal / 50 max per UTC day), idempotency keys, catalog caching, and global protection.
 3. **Google Gemini Developer API (Free Tier, No Billing Card):** Direct free tier models (`gemini-2.5-flash`, `gemini-2.5-flash-lite`) via `/v1beta/models` + `:generateContent`.
 4. **OpenRouter Free Dynamic Catalog ($0/month):** Dynamically queries `GET /api/v1/models` and strictly accepts only models with verified `"0"` pricing (`prompt="0"`, `completion="0"`, etc., including verified `openrouter/free`).
-5. **Android Offline Programming AI (On-Device GGUF / llama.cpp):** Optional explicit-consent download of `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` or `3B` from HuggingFace to app-private `filesDir` with SHA-256 + GGUF binary header verification.
+5. **Android Offline AI (Bundled On-Device GGUF / llama.cpp v1.2.0):** Ships `Qwen3-0.6B-UD-IQ3_XXS` (`282,088,128` B, Apache-2.0, SHA-256 verified) uncompressed inside `assets/models/` with native `arm64-v8a` `libsiprex_llama.so` (MIT). Zero separate model download required by users.
 6. **Zero-Cost Lock:** `FREE_ONLY=true`, `PAID_FALLBACK_ALLOWED=false`, `BILLING_ENABLED=false`. No paid model, billing upgrade, or paid fallback is ever permitted.
 
 ---
@@ -111,12 +111,11 @@ Expected JSON: `{"ok":true,"service":"siprex-zero-cost-worker","freeOnly":true,"
 
 ---
 
-## Section J — Enable Offline GGUF AI (Native NDK + Explicit User Download)
-1. In this workspace container, Android NDK/CMake is absent, so the APK builds cleanly with `GgufInspector` + `OfflineModelDownloadManager` + `CodeSolutionVerifier` static analyzer + `LlamaNativeBridge` JNI stub ready.
-2. To bundle native `llama.cpp` inference (`libsiprex_llama.so`) for release phones:
-   - Install **Android NDK (r27+)** and **CMake 3.22+** via Android Studio SDK Manager.
-   - Clone `https://github.com/ggml-org/llama.cpp` into `/app/third_party/llama.cpp` and uncomment `externalNativeBuild` in `/app/build.gradle.kts` pointing to `/app/src/main/cpp/CMakeLists.txt`.
-3. End users inside the app open **المحلي GGUF**, inspect RAM/Disk/Thermal/Wi-Fi, approve the consent dialog, and download `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (~1.06 GB, verified by SHA-256 + GGUF header) to private `filesDir`.
+## Section J — Offline GGUF AI Status & Play Asset Delivery Notes
+1. Native `llama.cpp v1.2.0` (`7b923e60af99239b876f33c192b736623ab573cf`) is **already integrated** and compiled for `arm64-v8a` using NDK `27.2.12479018` + CMake `3.31.6` into `lib/arm64-v8a/libsiprex_llama.so`.
+2. `Qwen3-0.6B-UD-IQ3_XXS` (`282,088,128` B, SHA-256 `0ed6dab036349ba8198324c70002a15397e8bdeb06748eee5c631f872e1eaf2f`, Apache-2.0) is **already bundled** in `app/src/main/assets/models/` (`noCompress += listOf("gguf")`) and extracted once into app-private `filesDir/offline_models/` (excluded from Android Auto Backup).
+3. For Google Play Store distribution, consider moving `assets/models/` into an `install-time` Play Asset Delivery pack (limit 1.5 GB) so the base APK/AAB stays small while keeping offline availability immediately after install without manual downloads.
+4. Keep Gemini/OpenRouter free-tier cloud routes as primary for Arabic and complex programming; host evaluation showed `Qwen3-0.6B-UD-IQ3_XXS` is fast and useful for short English CS/code snippets offline, but inaccurate on Arabic factual recall and multi-step reasoning.
 
 ---
 

@@ -11,6 +11,7 @@ plugins {
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
+  ndkVersion = "27.2.12479018"
 
   defaultConfig {
     applicationId = "com.aistudio.trainingbubble.arxmpk"
@@ -20,6 +21,19 @@ android {
     versionName = "2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
+
+    externalNativeBuild {
+      cmake {
+        arguments += listOf(
+          "-DANDROID_STL=c++_shared",
+          "-DCMAKE_BUILD_TYPE=Release"
+        )
+      }
+    }
 
     val dotEnvMap: Map<String, String> = rootProject.file(".env")
       .takeIf { it.exists() }
@@ -56,6 +70,13 @@ android {
     }
 
     buildConfigField("String", "OPENROUTER_PROXY_URL", "\"${readSecretValue("OPENROUTER_PROXY_URL")}\"")
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.31.6"
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -98,6 +119,9 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  androidResources {
+    noCompress += listOf("gguf")
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {

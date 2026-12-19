@@ -107,8 +107,10 @@ import com.example.service.CaptureConsentState
 import com.example.service.CapturePipelineStatus
 import com.example.service.FloatingBubbleService
 import com.example.service.ScreenCaptureHolder
+import com.example.offline.LocalOfflineProgrammingProvider
 import com.example.service.SessionPreferences
 import com.example.ui.screens.AiStatusAndSettingsScreen
+import com.example.ui.screens.LocalChatMessage
 import com.example.ui.screens.OfflineAiManagerScreen
 import com.example.ui.screens.OwnerDashboardScreen
 import com.example.ui.theme.DarkAmber
@@ -162,7 +164,25 @@ private fun TofasAssistantApp() {
 
     val backendClient = remember(context) { SiprexBackendClient(context = context.applicationContext) }
     val offlineDownloadManager = remember(context) { OfflineModelDownloadManager(context.applicationContext) }
+    val localOfflineProvider = remember(context) {
+        LocalOfflineProgrammingProvider(context.applicationContext, offlineDownloadManager)
+    }
     val offlineStates by offlineDownloadManager.states.collectAsStateWithLifecycle()
+    val loadedLocalModel by localOfflineProvider.loadedModel.collectAsStateWithLifecycle()
+    val isLocalGenerating by localOfflineProvider.isGenerating.collectAsStateWithLifecycle()
+    val localEngineError by localOfflineProvider.lastError.collectAsStateWithLifecycle()
+    var isLocalLoading by remember { mutableStateOf(false) }
+    var localChatMessages by remember { mutableStateOf<List<LocalChatMessage>>(emptyList()) }
+    var localChatJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    DisposableEffect(localOfflineProvider) {
+        localOfflineProvider.registerMemoryCallbacks()
+        onDispose {
+            localChatJob?.cancel()
+            localOfflineProvider.release()
+        }
+    }
+
     var deviceCaps by remember { mutableStateOf(DeviceCapabilityInspector.inspect(context.applicationContext)) }
     var backendUrl by remember {
         mutableStateOf(
@@ -188,6 +208,8 @@ private fun TofasAssistantApp() {
             try {
                 deviceCaps = DeviceCapabilityInspector.inspect(context.applicationContext)
                 val readyOffline = offlineDownloadManager.getReadyModelFile()
+                val bundledPresent = offlineDownloadManager.isBundledAssetPresent()
+                val nativeAvailable = LlamaNativeBridge.isNativeLibraryAvailable()
                 val statusResp = if (backendClient.isConfigured()) backendClient.fetchStatus() else null
                 val catalog = if (backendClient.isConfigured()) {
                     backendClient.fetchVerifiedFreeModels(forceRefresh = forceCatalog)
@@ -200,13 +222,17 @@ private fun TofasAssistantApp() {
                         operationMode = aiOperationMode,
                         quotaSnapshot = statusResp?.quota ?: currentOrch.quotaSnapshot,
                         cloudAvailable = statusResp?.ok == true,
-                        offlineAvailable = readyOffline != null && LlamaNativeBridge.isNativeLibraryAvailable(),
+                        offlineAvailable = loadedLocalModel != null || ((readyOffline != null || bundledPresent) && nativeAvailable),
                         offlineStatusSummary = when {
-                            readyOffline != null && LlamaNativeBridge.isNativeLibraryAvailable() ->
-                                "جاهز: ${readyOffline.first.displayName}"
-                            readyOffline != null ->
-                                "${readyOffline.first.displayName} (تحليل سكوني فقط بدون JNI)"
-                            else -> "لم يتم تنزيل نموذج بعد"
+                            loadedLocalModel != null ->
+                                "محمّل: ${loadedLocalModel?.displayName}"
+                            readyOffline != null && nativeAvailable ->
+                                "مهيّأ على الجهاز: ${readyOffline.first.displayName}"
+                            bundledPresent && nativeAvailable ->
+                                "مدمج وجاهز للتشغيل: ${com.example.offline.OfflineModelCatalog.bundledModel.displayName}"
+                            readyOffline != null || bundledPresent ->
+                                "${com.example.offline.OfflineModelCatalog.bundledModel.displayName} (يتطلب arm64-v8a / libsiprex_llama.so)"
+                            else -> "النموذج المدمج غير متاح في هذه الحزمة"
                         },
                         providerStatuses = statusResp?.providers ?: currentOrch.providerStatuses,
                         verifiedFreeCatalog = if (catalog.isNotEmpty()) catalog else currentOrch.verifiedFreeCatalog,
@@ -501,6 +527,11 @@ private fun TofasAssistantApp() {
                                     deviceCaps = deviceCaps,
                                     modelStates = offlineStates,
                                     nativeEngineAvailable = LlamaNativeBridge.isNativeLibraryAvailable(),
+                                    loadedModel = loadedLocalModel,
+                                    isLoadingModel = isLocalLoading,
+                                    isGenerating = isLocalGenerating,
+                                    engineError = localEngineError,
+                                    chatMessages = localChatMessages,
                                     onRefreshDeviceCaps = {
                                         deviceCaps = DeviceCapabilityInspector.inspect(context.applicationContext)
                                     },
@@ -514,8 +545,81 @@ private fun TofasAssistantApp() {
                                     onPauseDownload = { modelId ->
                                         offlineDownloadManager.pauseDownload(modelId)
                                     },
+                                    onCancelDownload = { modelId ->
+                                        offlineDownloadManager.cancelDownload(modelId)
+                                    },
                                     onDeleteModel = { modelId ->
+                                        if (loadedLocalModel?.modelId == modelId) {
+                                            localOfflineProvider.unloadModel()
+                                        }
                                         offlineDownloadManager.deleteModel(modelId)
+                                    },
+                                    onLoadModel = { modelId, ctxLen ->
+                                        coroutineScope.launch {
+                                            isLocalLoading = true
+                                            try {
+                                                localOfflineProvider.loadModel(modelId = modelId, contextLength = ctxLen)
+                                                refreshCloudAndOfflineStatus(forceCatalog = false)
+                                            } finally {
+                                                isLocalLoading = false
+                                            }
+                                        }
+                                    },
+                                    onUnloadModel = {
+                                        localChatJob?.cancel()
+                                        localOfflineProvider.unloadModel()
+                                        refreshCloudAndOfflineStatus(forceCatalog = false)
+                                    },
+                                    onSendChatPrompt = { prompt, maxTokens ->
+                                        val userMsg = LocalChatMessage("u_${System.currentTimeMillis()}", true, prompt)
+                                        val botId = "a_${System.currentTimeMillis() + 1}"
+                                        localChatMessages = localChatMessages + userMsg + LocalChatMessage(botId, false, "")
+                                        localChatJob?.cancel()
+                                        localChatJob = coroutineScope.launch {
+                                            val acc = StringBuilder()
+                                            try {
+                                                localOfflineProvider.streamChat(
+                                                    userPrompt = prompt,
+                                                    maxTokens = maxTokens
+                                                ).collect { piece ->
+                                                    acc.append(piece)
+                                                    val currentText = acc.toString()
+                                                    localChatMessages = localChatMessages.map {
+                                                        if (it.id == botId) it.copy(text = currentText) else it
+                                                    }
+                                                }
+                                                if (acc.isEmpty()) {
+                                                    localChatMessages = localChatMessages.map {
+                                                        if (it.id == botId) it.copy(text = localOfflineProvider.lastError.value ?: "تم إيقاف التوليد.") else it
+                                                    }
+                                                }
+                                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                                if (acc.isEmpty()) {
+                                                    localChatMessages = localChatMessages.map {
+                                                        if (it.id == botId) it.copy(text = "تم إيقاف التوليد.") else it
+                                                    }
+                                                }
+                                            } catch (e: Exception) {
+                                                localChatMessages = localChatMessages.map {
+                                                    if (it.id == botId) it.copy(text = "خطأ: ${e.message ?: "تعذّر التوليد المحلي"}") else it
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onStopGeneration = {
+                                        localOfflineProvider.stopGeneration()
+                                        localChatJob?.cancel()
+                                    },
+                                    onClearChat = {
+                                        localChatJob?.cancel()
+                                        localChatMessages = emptyList()
+                                    },
+                                    onSelectLocalMode = {
+                                        aiOperationMode = AiOperationMode.OFFLINE_ONLY
+                                        SessionPreferences.saveAiOperationModeKey(context.applicationContext, AiOperationMode.OFFLINE_ONLY.key)
+                                        BubbleStateBus.updateAiOrchestratorStatus(
+                                            bubbleState.aiOrchestratorStatus.copy(operationMode = AiOperationMode.OFFLINE_ONLY)
+                                        )
                                     }
                                 )
                             }

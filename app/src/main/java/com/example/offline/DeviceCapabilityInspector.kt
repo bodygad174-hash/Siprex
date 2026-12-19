@@ -8,15 +8,31 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Debug
 import android.os.PowerManager
 import android.os.StatFs
 import java.io.File
 
-enum class DeviceThermalLevel {
-    NORMAL,
-    ELEVATED,
-    CRITICAL
+enum class DeviceThermalLevel(val labelArabic: String) {
+    NORMAL("طبيعية"),
+    ELEVATED("مرتفعة (تقليل الأنوية)"),
+    CRITICAL("حرجة (إيقاف مؤقت للحماية)")
 }
+
+enum class DeviceCompatibilityTier(val labelArabic: String) {
+    UNSUPPORTED_ABI("معمارية غير مدعومة (يتطلب arm64-v8a)"),
+    UNSUPPORTED_LOW_RAM("ذاكرة منخفضة (السحابة متاحة)"),
+    LIMITED_3GB("مناسب محدود (3 GB • سياق 1024)"),
+    BALANCED_4GB("متوازن (4 GB • سياق 2048)"),
+    RECOMMENDED_6GB_PLUS("موصى به (6 GB+ • سياق 2048–4096)")
+}
+
+data class RuntimeMemorySnapshot(
+    val availableRamMb: Long,
+    val totalRamMb: Long,
+    val nativeHeapAllocatedMb: Long,
+    val javaHeapUsedMb: Long
+)
 
 data class DeviceCapabilitiesSnapshot(
     val totalRamMb: Long,
@@ -34,7 +50,9 @@ data class DeviceCapabilitiesSnapshot(
     val recommendedModelId: String?,
     val recommendedThreads: Int,
     val recommendedContextLength: Int,
-    val suitabilityWarning: String?
+    val suitabilityWarning: String?,
+    val compatibilityTier: DeviceCompatibilityTier = DeviceCompatibilityTier.BALANCED_4GB,
+    val canRunLocalSafely: Boolean = true
 )
 
 object DeviceCapabilityInspector {
@@ -77,6 +95,30 @@ object DeviceCapabilityInspector {
         )
     }
 
+    /**
+     * Lightweight real-time memory snapshot measured directly from ActivityManager,
+     * native heap allocator, and JVM runtime (never theoretical estimates alone).
+     */
+    fun readMemorySnapshot(context: Context): RuntimeMemorySnapshot {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val nativeMb = runCatching { Debug.getNativeHeapAllocatedSize() / (1024L * 1024L) }.getOrDefault(0L)
+        val rt = Runtime.getRuntime()
+        val javaUsedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
+        return RuntimeMemorySnapshot(
+            availableRamMb = (memInfo.availMem / (1024L * 1024L)).coerceAtLeast(0L),
+            totalRamMb = (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(0L),
+            nativeHeapAllocatedMb = nativeMb.coerceAtLeast(0L),
+            javaHeapUsedMb = javaUsedMb
+        )
+    }
+
+    /**
+     * Fast connectivity check used by AIOrchestrator to avoid dead network calls when offline.
+     */
+    fun isInternetConnected(context: Context): Boolean = inspectNetwork(context).first
+
     internal fun evaluateCapabilities(
         totalRamMb: Long,
         availableRamMb: Long,
@@ -91,35 +133,54 @@ object DeviceCapabilityInspector {
         batteryPercent: Int,
         isCharging: Boolean
     ): DeviceCapabilitiesSnapshot {
-        val recommendedModelId = when {
-            isLowRamDevice || totalRamMb < 2_500L -> null
-            totalRamMb >= 6_000L && freeDiskMb >= 2_500L -> OfflineModelCatalog.QWEN_3B_ID
-            freeDiskMb >= 1_400L -> OfflineModelCatalog.QWEN_1_5B_ID
-            else -> null
+        val tier = when {
+            !isArm64 -> DeviceCompatibilityTier.UNSUPPORTED_ABI
+            isLowRamDevice || totalRamMb < 1_800L -> DeviceCompatibilityTier.UNSUPPORTED_LOW_RAM
+            totalRamMb < 3_500L -> DeviceCompatibilityTier.LIMITED_3GB
+            totalRamMb < 5_500L -> DeviceCompatibilityTier.BALANCED_4GB
+            else -> DeviceCompatibilityTier.RECOMMENDED_6GB_PLUS
+        }
+
+        val canRunSafely = tier != DeviceCompatibilityTier.UNSUPPORTED_ABI &&
+            tier != DeviceCompatibilityTier.UNSUPPORTED_LOW_RAM &&
+            thermalLevel != DeviceThermalLevel.CRITICAL &&
+            (freeDiskMb == 0L || freeDiskMb >= 400L)
+
+        val recommendedModelId = if (canRunSafely && freeDiskMb >= 400L) {
+            OfflineModelCatalog.BUNDLED_MODEL_ID
+        } else {
+            null
         }
 
         val recommendedThreads = when {
             thermalLevel == DeviceThermalLevel.CRITICAL -> 2
+            thermalLevel == DeviceThermalLevel.ELEVATED -> 2
             cpuCores >= 8 -> 4
             cpuCores >= 4 -> 3
             else -> 2
         }.coerceAtMost(cpuCores)
 
-        val recommendedContext = when {
-            totalRamMb >= 6_000L && availableRamMb >= 2_000L -> 4096
-            totalRamMb >= 3_500L -> 2048
+        val recommendedContext = when (tier) {
+            DeviceCompatibilityTier.RECOMMENDED_6GB_PLUS ->
+                if (availableRamMb >= 1_800L) 4096 else 2048
+            DeviceCompatibilityTier.BALANCED_4GB ->
+                if (availableRamMb >= 1_000L) 2048 else 1024
             else -> 1024
         }
 
         val warning = when {
+            !isArm64 ->
+                "معمارية المعالج (${primaryAbi.ifBlank { "غير معروفة" }}) غير مدعومة للتشغيل المحلي (يتطلب arm64-v8a) — تبقى خدمات Gemini و OpenRouter متاحة عند الاتصال."
             thermalLevel == DeviceThermalLevel.CRITICAL ->
-                "الجهاز مرتفع الحرارة حالياً — تم تقليل الموارد المحلية لحماية المعالج"
-            isLowRamDevice || totalRamMb < 2_500L ->
-                "الذاكرة العشوائية (${totalRamMb} MB) منخفضة لتشغيل نماذج GGUF محلياً — يُنصح باستخدام الوضع السحابي المجاني"
-            freeDiskMb < 1_400L ->
-                "المساحة الحرة (${freeDiskMb} MB) غير كافية لتنزيل نموذج Qwen 1.5B (يتطلب ~1.35 GB)"
-            availableRamMb < 900L ->
-                "الذاكرة المتاحة حالياً منخفضة (${availableRamMb} MB)؛ سيتم تحرير الموارد فور انتهاء المعالجة"
+                "الجهاز مرتفع الحرارة حالياً — تم تأجيل التشغيل المحلي لحماية المعالج وتبقى الخدمات السحابية متاحة."
+            isLowRamDevice || totalRamMb < 1_800L ->
+                "الذاكرة العشوائية (${totalRamMb} MB) منخفضة لتشغيل النموذج المحلي المدمج بأمان — تبقى الخدمات السحابية متاحة عند توفر الإنترنت."
+            freeDiskMb in 1 until 400L ->
+                "المساحة الحرة (${freeDiskMb} MB) أقل من المطلوب (~400 MB) لتجهيز النموذج المدمج على الجهاز."
+            availableRamMb in 1 until 650L ->
+                "الذاكرة المتاحة حالياً منخفضة (${availableRamMb} MB)؛ يُفضّل إغلاق تطبيقات الخلفية أو استخدام الوضع السحابي."
+            tier == DeviceCompatibilityTier.LIMITED_3GB ->
+                "جهاز بذاكرة 3 GB: تم ضبط السياق الافتراضي على 1024 لتقليل استهلاك الرام وتجنّب إغلاق التطبيق."
             else -> null
         }
 
@@ -139,7 +200,9 @@ object DeviceCapabilityInspector {
             recommendedModelId = recommendedModelId,
             recommendedThreads = recommendedThreads,
             recommendedContextLength = recommendedContext,
-            suitabilityWarning = warning
+            suitabilityWarning = warning,
+            compatibilityTier = tier,
+            canRunLocalSafely = canRunSafely
         )
     }
 
@@ -157,22 +220,38 @@ object DeviceCapabilityInspector {
         }
     }
 
+    internal fun evaluateBatteryTemperatureCelsius(tempTenthsC: Int): DeviceThermalLevel = when {
+        tempTenthsC >= 430 -> DeviceThermalLevel.CRITICAL
+        tempTenthsC >= 390 -> DeviceThermalLevel.ELEVATED
+        else -> DeviceThermalLevel.NORMAL
+    }
+
     private fun inspectThermal(context: Context): DeviceThermalLevel {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return DeviceThermalLevel.NORMAL
-        return try {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                ?: return DeviceThermalLevel.NORMAL
-            when (pm.currentThermalStatus) {
-                PowerManager.THERMAL_STATUS_SEVERE,
-                PowerManager.THERMAL_STATUS_CRITICAL,
-                PowerManager.THERMAL_STATUS_EMERGENCY,
-                PowerManager.THERMAL_STATUS_SHUTDOWN -> DeviceThermalLevel.CRITICAL
-                PowerManager.THERMAL_STATUS_MODERATE -> DeviceThermalLevel.ELEVATED
-                else -> DeviceThermalLevel.NORMAL
+        var level = DeviceThermalLevel.NORMAL
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            level = try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                when (pm?.currentThermalStatus) {
+                    PowerManager.THERMAL_STATUS_SEVERE,
+                    PowerManager.THERMAL_STATUS_CRITICAL,
+                    PowerManager.THERMAL_STATUS_EMERGENCY,
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> DeviceThermalLevel.CRITICAL
+                    PowerManager.THERMAL_STATUS_MODERATE -> DeviceThermalLevel.ELEVATED
+                    else -> DeviceThermalLevel.NORMAL
+                }
+            } catch (_: Exception) {
+                DeviceThermalLevel.NORMAL
             }
+        }
+        // Real hardware fallback for API 24-28 (and extra guard on newer devices)
+        val batteryLevel = try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+            if (tempTenths > 0) evaluateBatteryTemperatureCelsius(tempTenths) else DeviceThermalLevel.NORMAL
         } catch (_: Exception) {
             DeviceThermalLevel.NORMAL
         }
+        return if (batteryLevel.ordinal > level.ordinal) batteryLevel else level
     }
 
     private fun inspectBattery(context: Context): Pair<Int, Boolean> {

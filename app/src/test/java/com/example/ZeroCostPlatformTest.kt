@@ -39,6 +39,7 @@ import com.example.ai.TaskRequirements
 import com.example.ai.UserAnswerCheck
 import com.example.offline.DeviceCapabilitiesSnapshot
 import com.example.offline.DeviceCapabilityInspector
+import com.example.offline.DeviceCompatibilityTier
 import com.example.offline.DeviceThermalLevel
 import com.example.offline.GgufInspector
 import com.example.offline.LocalLlamaInferenceDriver
@@ -47,9 +48,12 @@ import com.example.offline.OfflineDownloadStatus
 import com.example.offline.OfflineEngineMode
 import com.example.offline.OfflineModelCatalog
 import com.example.offline.OfflineModelDownloadManager
+import com.example.offline.TokenStreamCallback
 import com.example.ui.screens.formatIsoToLocalTime
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -265,8 +269,28 @@ class ZeroCostPlatformTest {
 
         val fakeDriver = object : LocalLlamaInferenceDriver {
             override fun isNativeAvailable() = true
-            override fun generateWithGguf(modelFile: File, prompt: String, contextLength: Int, threads: Int, maxTokens: Int): String =
-                jsonAnswer("def solve(): return 5")
+            override fun initBackend() = true
+            override fun getRevisionInfo() = "llama.cpp ${OfflineModelCatalog.LLAMA_CPP_TAG} (${OfflineModelCatalog.LLAMA_CPP_COMMIT})"
+            override fun getLastError() = ""
+            override fun loadModel(modelFile: File, contextLength: Int, threads: Int): Long = 101L
+            override fun getModelSummary(handle: Long) = "FakeQwenGGUF ctx=2048"
+            override fun requestStop(handle: Long) {}
+            override fun clearContext(handle: Long) {}
+            override fun generateStream(
+                handle: Long,
+                systemPrompt: String,
+                userPrompt: String,
+                maxTokens: Int,
+                temperature: Float,
+                topP: Float,
+                topK: Int,
+                callback: TokenStreamCallback?
+            ): String {
+                val out = jsonAnswer("def solve(): return 5")
+                callback?.onToken(out)
+                return out
+            }
+            override fun freeModel(handle: Long) {}
         }
 
         val offlineProvider = LocalOfflineProgrammingProvider(
@@ -320,7 +344,7 @@ class ZeroCostPlatformTest {
         assertEquals(ProviderKind.LOCAL_OFFLINE, orchestrator.status.value.lastActiveProvider)
         val disclosure = orchestrator.status.value.lastExecutionDisclosure
         assertNotNull(disclosure)
-        assertTrue(disclosure!!.staticallyAnalyzed)
+        assertTrue(disclosure!!.generated)
         assertFalse(disclosure.compiled)
         assertFalse(disclosure.executed)
 
@@ -446,12 +470,12 @@ class ZeroCostPlatformTest {
                     totalRamMb = 6000, availableRamMb = 3000, isLowRamDevice = false,
                     freeDiskMb = freeDisk, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
                     isUnmeteredNetwork = isUnmetered, isConnected = true, thermalLevel = DeviceThermalLevel.NORMAL,
-                    batteryPercent = 80, isCharging = false, recommendedModelId = OfflineModelCatalog.QWEN_1_5B_ID,
+                    batteryPercent = 80, isCharging = false, recommendedModelId = OfflineModelCatalog.BUNDLED_MODEL_ID,
                     recommendedThreads = 4, recommendedContextLength = 2048, suitabilityWarning = null
                 )
             }
         )
-        val spec = OfflineModelCatalog.models.first()
+        val spec = OfflineModelCatalog.bundledModel
         mgr.deleteModel(spec.id)
 
         // A. No explicit user consent -> rejected
@@ -502,15 +526,42 @@ class ZeroCostPlatformTest {
         assertTrue(okRes.verifiedSha256)
         assertEquals(12L, okRes.headerInfo?.tensorCount)
 
-        // G. Delete removes installed files
+        // H. Delete removes step F model; cancelDownload removes .part and resets state to NOT_INSTALLED
         mgr.deleteModel(spec.id)
-        assertFalse(mgr.getFinalModelFile(spec).exists())
-        assertFalse(mgr.getPartModelFile(spec).exists())
+        delay(100L)
+        val partialCancel = mgr.getPartModelFile(spec).apply { writeBytes(fullPayload.copyOfRange(0, splitPoint)) }
+        assertTrue(partialCancel.exists())
+        mgr.cancelDownload(spec.id)
+        assertFalse(partialCancel.exists())
+        val expectedAfterCancel = if (spec.isBundled && mgr.isBundledAssetPresent(spec)) {
+            OfflineDownloadStatus.BUNDLED_READY_TO_EXTRACT
+        } else {
+            OfflineDownloadStatus.NOT_INSTALLED
+        }
+        assertEquals(expectedAfterCancel, mgr.states.value[spec.id]?.status)
+
+        // I. Verified metadata persists across app restarts; truncated file is rejected as FAILED
+        val restartFile = File(mgr.modelsDirectory, "restart_candidate.gguf").apply { writeBytes(fullPayload) }
+        val verified = mgr.verifyAndFinalizeFile(matchingSpec, restartFile)
+        assertEquals(OfflineDownloadStatus.READY, verified.status)
+        val mgrAfterRestart = OfflineModelDownloadManager(ctx, httpClient = fakeClient)
+        val reloadedState = mgrAfterRestart.states.value[spec.id]
+        assertNotNull(reloadedState)
+        assertEquals(OfflineDownloadStatus.READY, reloadedState!!.status)
+        assertTrue(reloadedState.downloadedBytes == fullPayload.size.toLong())
+
+        // Corrupt/truncate persisted file and confirm restart check marks FAILED
+        mgrAfterRestart.getFinalModelFile(spec).writeBytes(fullPayload.copyOfRange(0, 28))
+        mgrAfterRestart.refreshInstalledStates()
+        assertEquals(OfflineDownloadStatus.FAILED, mgrAfterRestart.states.value[spec.id]?.status)
+
+        mgrAfterRestart.deleteModel(spec.id)
+        assertFalse(mgrAfterRestart.getFinalModelFile(spec).exists())
     }
 
-    // 6. LocalOfflineProgrammingProvider honesty when native library is missing
+    // 6. LocalOfflineProgrammingProvider honesty when native library is missing + real lifecycle tests
     @Test
-    fun `LocalOfflineProgrammingProvider reports honest STATIC_ANALYZER_ONLY mode when native library is missing`() = runBlocking {
+    fun `LocalOfflineProgrammingProvider reports NATIVE_LIBRARY_MISSING honestly when native lib unavailable`() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         val dlMgr = OfflineModelDownloadManager(ctx, skipSha256InFastTest = true)
         val spec = OfflineModelCatalog.models.first()
@@ -522,12 +573,28 @@ class ZeroCostPlatformTest {
 
         val noNativeDriver = object : LocalLlamaInferenceDriver {
             override fun isNativeAvailable() = false
-            override fun generateWithGguf(modelFile: File, prompt: String, contextLength: Int, threads: Int, maxTokens: Int): String =
-                error("should not invoke missing native library")
+            override fun initBackend() = false
+            override fun getRevisionInfo() = "missing"
+            override fun getLastError() = "missing"
+            override fun loadModel(modelFile: File, contextLength: Int, threads: Int) = error("should not invoke missing native library")
+            override fun getModelSummary(handle: Long) = ""
+            override fun requestStop(handle: Long) {}
+            override fun clearContext(handle: Long) {}
+            override fun generateStream(
+                handle: Long,
+                systemPrompt: String,
+                userPrompt: String,
+                maxTokens: Int,
+                temperature: Float,
+                topP: Float,
+                topK: Int,
+                callback: TokenStreamCallback?
+            ): String = error("should not invoke missing native library")
+            override fun freeModel(handle: Long) {}
         }
         val provider = LocalOfflineProgrammingProvider(ctx, dlMgr, noNativeDriver)
         val (mode, _, _) = provider.inspectEngineMode()
-        assertEquals(OfflineEngineMode.STATIC_ANALYZER_ONLY, mode)
+        assertEquals(OfflineEngineMode.NATIVE_LIBRARY_MISSING, mode)
 
         val resp = provider.generateResponse(
             ProviderCompletionRequest(
@@ -536,11 +603,99 @@ class ZeroCostPlatformTest {
             )
         )
         assertFalse(resp.ok)
-        val disclosure = resp.executionDisclosure
-        assertNotNull(disclosure)
-        assertTrue(disclosure!!.staticallyAnalyzed)
-        assertFalse(disclosure.compiled)
-        assertFalse(disclosure.executed)
+        assertTrue(resp.error is AiProviderError.BackendNotConfigured)
+
+        dlMgr.deleteModel(spec.id)
+    }
+
+    @Test
+    fun `LocalOfflineProgrammingProvider enforces safety checks and supports load stream stop and unload lifecycle`() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val dlMgr = OfflineModelDownloadManager(ctx, skipSha256InFastTest = true)
+        val spec = OfflineModelCatalog.models.first()
+        dlMgr.getFinalModelFile(spec).apply {
+            parentFile?.mkdirs()
+            writeBytes(buildValidGgufBytes())
+        }
+        dlMgr.refreshInstalledStates()
+
+        val stopCalled = AtomicInteger(0)
+        val freeCalled = AtomicInteger(0)
+        var currentCaps = DeviceCapabilitiesSnapshot(
+            totalRamMb = 6000, availableRamMb = 3500, isLowRamDevice = false,
+            freeDiskMb = 4000, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
+            isUnmeteredNetwork = true, isConnected = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 90, isCharging = true, recommendedModelId = spec.id,
+            recommendedThreads = 4, recommendedContextLength = 2048, suitabilityWarning = null
+        )
+
+        val fakeDriver = object : LocalLlamaInferenceDriver {
+            override fun isNativeAvailable() = true
+            override fun initBackend() = true
+            override fun getRevisionInfo() = "llama.cpp ${OfflineModelCatalog.LLAMA_CPP_TAG}"
+            override fun getLastError() = ""
+            override fun loadModel(modelFile: File, contextLength: Int, threads: Int): Long = 777L
+            override fun getModelSummary(handle: Long) = "Qwen2.5-Coder ctx=2048"
+            override fun requestStop(handle: Long) { stopCalled.incrementAndGet() }
+            override fun clearContext(handle: Long) {}
+            override fun generateStream(
+                handle: Long,
+                systemPrompt: String,
+                userPrompt: String,
+                maxTokens: Int,
+                temperature: Float,
+                topP: Float,
+                topK: Int,
+                callback: TokenStreamCallback?
+            ): String {
+                val pieces = listOf("def ", "add(a, b):\n", "    return a + b")
+                val sb = StringBuilder()
+                for (p in pieces) {
+                    if (callback?.onToken(p) == false) break
+                    sb.append(p)
+                }
+                return sb.toString()
+            }
+            override fun freeModel(handle: Long) { freeCalled.incrementAndGet() }
+        }
+
+        val provider = LocalOfflineProgrammingProvider(ctx, dlMgr, fakeDriver) { currentCaps }
+
+        // Safety checks: critical thermal & low available RAM & oversized context
+        assertFalse(provider.evaluateLoadSafety(spec, 2048, currentCaps.copy(thermalLevel = DeviceThermalLevel.CRITICAL)).safe)
+        assertFalse(provider.evaluateLoadSafety(spec, 2048, currentCaps.copy(availableRamMb = 400L)).safe)
+        assertFalse(provider.evaluateLoadSafety(spec, 4096, currentCaps.copy(availableRamMb = 800L)).safe)
+        assertFalse(provider.evaluateLoadSafety(spec, 2048, currentCaps.copy(isLowRamDevice = true, totalRamMb = 1500L)).safe)
+        assertTrue(provider.evaluateLoadSafety(spec, 2048, currentCaps).safe)
+
+        // Verified bundled model metadata check (Qwen3-0.6B UD-IQ3_XXS, Apache-2.0)
+        assertTrue(spec.isBundled)
+        assertEquals(OfflineModelCatalog.BUNDLED_ASSET_PATH, spec.assetPath)
+        assertEquals(282_088_128L, spec.expectedSizeBytes)
+        assertEquals("0ed6dab036349ba8198324c70002a15397e8bdeb06748eee5c631f872e1eaf2f", spec.sha256)
+        assertEquals("Apache-2.0", spec.license)
+        assertEquals("v1.2.0", OfflineModelCatalog.LLAMA_CPP_TAG)
+        assertEquals("7b923e60af99239b876f33c192b736623ab573cf", OfflineModelCatalog.LLAMA_CPP_COMMIT)
+
+        // Unloaded mode -> Load -> Loaded mode -> Stream -> Stop -> Unload
+        assertEquals(OfflineEngineMode.NATIVE_READY_UNLOADED, provider.inspectEngineMode().first)
+        val loadRes = provider.loadModel(spec.id, contextLength = 2048, threads = 4)
+        assertTrue(loadRes.isSuccess)
+        assertEquals(OfflineEngineMode.NATIVE_MODEL_LOADED, provider.inspectEngineMode().first)
+
+        val chunks = mutableListOf<String>()
+        val collectJob = launch {
+            provider.streamChat("Write add in Python", maxTokens = 256).collect { chunks.add(it) }
+        }
+        collectJob.join()
+        assertEquals("def add(a, b):\n    return a + b", chunks.joinToString(""))
+
+        provider.stopGeneration()
+        assertTrue(stopCalled.get() >= 1)
+
+        provider.unloadModel()
+        assertEquals(OfflineEngineMode.NATIVE_READY_UNLOADED, provider.inspectEngineMode().first)
+        assertEquals(1, freeCalled.get())
 
         dlMgr.deleteModel(spec.id)
     }
@@ -563,7 +718,7 @@ class ZeroCostPlatformTest {
             isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
             batteryPercent = 90, isCharging = true
         )
-        assertEquals(OfflineModelCatalog.QWEN_3B_ID, highEnd.recommendedModelId)
+        assertEquals(OfflineModelCatalog.BUNDLED_MODEL_ID, highEnd.recommendedModelId)
         assertEquals(4, highEnd.recommendedThreads)
         assertEquals(4096, highEnd.recommendedContextLength)
     }
@@ -597,15 +752,190 @@ class ZeroCostPlatformTest {
 
         composeRule.onNodeWithTag("tab_offline_ai").performClick()
         composeRule.onNodeWithTag("offline_engine_status_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("activate_local_ai_mode_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("device_capabilities_card").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("offline_download_button_${OfflineModelCatalog.QWEN_1_5B_ID}")
+        composeRule.onNodeWithTag("offline_ctx_2048_chip").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("offline_bundled_model_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("offline_load_button_${OfflineModelCatalog.BUNDLED_MODEL_ID}")
             .performScrollTo()
-            .performClick()
-        composeRule.onNodeWithTag("offline_consent_dialog").assertIsDisplayed()
-        composeRule.onNodeWithTag("offline_confirm_consent_button").performClick()
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("offline_chat_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("offline_chat_input").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("tab_owner").performClick()
         composeRule.onNodeWithTag("owner_policy_lock_card").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("owner_token_input").performScrollTo().assertIsDisplayed()
+    }
+
+    // 10. Phase 2: 3 GB, 4 GB, 6 GB, 8 GB, ABI, low-RAM, and thermal classification
+    @Test
+    fun `DeviceCapabilityInspector classifies 3GB 4GB 6GB 8GB non-arm64 and thermal critical accurately`() {
+        val arm32 = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 4000, availableRamMb = 2500, isLowRamDevice = false,
+            freeDiskMb = 5000, cpuCores = 4, primaryAbi = "armeabi-v7a", isArm64 = false,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 80, isCharging = false
+        )
+        assertEquals(DeviceCompatibilityTier.UNSUPPORTED_ABI, arm32.compatibilityTier)
+        assertFalse(arm32.canRunLocalSafely)
+
+        val ram3 = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 3000, availableRamMb = 1200, isLowRamDevice = false,
+            freeDiskMb = 2000, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 75, isCharging = false
+        )
+        assertEquals(DeviceCompatibilityTier.LIMITED_3GB, ram3.compatibilityTier)
+        assertTrue(ram3.canRunLocalSafely)
+        assertEquals(1024, ram3.recommendedContextLength)
+
+        val ram4 = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 4000, availableRamMb = 2000, isLowRamDevice = false,
+            freeDiskMb = 4000, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 75, isCharging = false
+        )
+        assertEquals(DeviceCompatibilityTier.BALANCED_4GB, ram4.compatibilityTier)
+        assertEquals(2048, ram4.recommendedContextLength)
+
+        val ram6 = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 6000, availableRamMb = 3000, isLowRamDevice = false,
+            freeDiskMb = 5000, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 75, isCharging = false
+        )
+        assertEquals(DeviceCompatibilityTier.RECOMMENDED_6GB_PLUS, ram6.compatibilityTier)
+        assertEquals(4096, ram6.recommendedContextLength)
+
+        val ram8Hot = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 8000, availableRamMb = 5000, isLowRamDevice = false,
+            freeDiskMb = 8000, cpuCores = 8, primaryAbi = "arm64-v8a", isArm64 = true,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.CRITICAL,
+            batteryPercent = 75, isCharging = false
+        )
+        assertFalse(ram8Hot.canRunLocalSafely)
+        assertEquals(2, ram8Hot.recommendedThreads)
+        assertNotNull(ram8Hot.suitabilityWarning)
+    }
+
+    // 11. Phase 3: Offline routing skips cloud calls, rejects images, and blocks unverified cloud prices
+    @Test
+    fun `AIOrchestrator skips network when offline, rejects images offline, and blocks unverified cloud prices`() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val cloudCalls = AtomicInteger(0)
+        val offlineModelIds = mutableListOf<String>()
+
+        val cloudSpy = object : SiprexAIProvider {
+            override val providerId = "gemini"
+            override val displayName = "Gemini"
+            override suspend fun getAvailableModels(forceRefresh: Boolean) = listOf(
+                ModelMetadata("gemini-2.5-flash", "Gemini", providerId, capabilities = listOf(CapabilityCategory.CODING), priceVerifiedZero = true)
+            )
+            override suspend fun getModelCapabilities(modelId: String) = listOf(CapabilityCategory.CODING)
+            override suspend fun getModelPricing(modelId: String) = ModelPricingInfo(0.0, 0.0, isVerifiedFree = true)
+            override fun validateFreeEligibility(model: ModelMetadata, task: TaskRequirements) = FreeEligibilityResult(true, "OK", "free")
+            override suspend fun generateResponse(request: ProviderCompletionRequest): ProviderCompletionResponse {
+                cloudCalls.incrementAndGet()
+                return ProviderCompletionResponse(ok = true, providerId = providerId, modelId = request.modelId, content = jsonAnswer("ok"), priceVerifiedZero = false)
+            }
+            override suspend fun getProviderStatus() = ProviderRuntimeStatus(providerId, displayName, true, true, true, 1)
+        }
+
+        val fakeLocal = object : SiprexAIProvider {
+            override val providerId = "local_offline"
+            override val displayName = "Local Qwen3"
+            override suspend fun getAvailableModels(forceRefresh: Boolean) = emptyList<ModelMetadata>()
+            override suspend fun getModelCapabilities(modelId: String) = listOf(CapabilityCategory.CODING)
+            override suspend fun getModelPricing(modelId: String) = ModelPricingInfo(0.0, 0.0, isVerifiedFree = true)
+            override fun validateFreeEligibility(model: ModelMetadata, task: TaskRequirements) = FreeEligibilityResult(true, "OK", "local")
+            override suspend fun generateResponse(request: ProviderCompletionRequest): ProviderCompletionResponse {
+                offlineModelIds.add(request.modelId)
+                return ProviderCompletionResponse(
+                    ok = true,
+                    providerId = providerId,
+                    modelId = request.modelId,
+                    content = jsonAnswer("4"),
+                    priceVerifiedZero = true,
+                    executionDisclosure = CodeExecutionDisclosure(
+                        generated = true,
+                        reviewed = false,
+                        staticallyAnalyzed = false,
+                        compiled = false,
+                        executed = false
+                    )
+                )
+            }
+            override suspend fun getProviderStatus() = ProviderRuntimeStatus(providerId, displayName, true, true, true, 1)
+        }
+
+        val offlineOrchestrator = AIOrchestrator(
+            primaryClient = object : PrimaryVisionAndSolveClient {
+                override suspend fun quickDetect(screenshot: Bitmap) = error("no network")
+                override suspend fun readQuestions(screenshot: Bitmap, knownQuestionId: String) = error("no network")
+                override suspend fun solveQuestions(detection: QuestionDetectionResult, activeQuestionHint: String?) = error("no network")
+            },
+            openRouterTransport = OpenRouterProvider(proxyUrlProvider = { "" }),
+            parseQuickFn = assistant::parseQuickDetectionResponse,
+            parseDetectFn = assistant::parseDetectionResponse,
+            parseSolveFn = assistant::parseScreenScanResponse,
+            metrics = PipelineMetrics(),
+            zeroCostProviders = listOf(cloudSpy),
+            offlineProvider = fakeLocal,
+            networkAvailabilityProvider = { false }
+        )
+
+        // Text question offline -> ZERO cloud calls, routes directly to bundled Qwen3 ID
+        val offRes = offlineOrchestrator.solveQuestions(sampleDetection("offline_direct_1"))
+        assertEquals(0, cloudCalls.get())
+        assertEquals("offline:${OfflineModelCatalog.BUNDLED_MODEL_ID}", offRes.modelUsed)
+        assertEquals(listOf(OfflineModelCatalog.BUNDLED_MODEL_ID), offlineModelIds)
+
+        // Image request offline -> throws clear OFFLINE_MODALITY_UNSUPPORTED
+        var modalityErrorCode: String? = null
+        try {
+            offlineOrchestrator.solveQuestions(
+                sampleDetection("offline_img_1"),
+                multimodalImageDataUrl = "data:image/png;base64,iVBORw0KGgo="
+            )
+        } catch (e: OpenRouterHttpException) {
+            modalityErrorCode = e.errorCode
+        }
+        assertEquals("OFFLINE_MODALITY_UNSUPPORTED", modalityErrorCode)
+
+        // CLOUD_FREE_ONLY offline -> fails immediately with zero cloud calls
+        offlineOrchestrator.setOperationMode(AiOperationMode.CLOUD_FREE_ONLY)
+        var cloudOnlyCode: String? = null
+        try {
+            offlineOrchestrator.solveQuestions(sampleDetection("offline_cloud_only_1"))
+        } catch (e: OpenRouterHttpException) {
+            cloudOnlyCode = e.errorCode
+        }
+        assertEquals("NO_INTERNET_CLOUD_ONLY", cloudOnlyCode)
+        assertEquals(0, cloudCalls.get())
+
+        // Also check non-arm64 ABI safety guard on LocalOfflineProgrammingProvider
+        val dlMgr = OfflineModelDownloadManager(ctx, skipSha256InFastTest = true)
+        val localProvider = LocalOfflineProgrammingProvider(ctx, dlMgr)
+        val arm32Caps = DeviceCapabilityInspector.evaluateCapabilities(
+            totalRamMb = 4000, availableRamMb = 2500, isLowRamDevice = false,
+            freeDiskMb = 4000, cpuCores = 4, primaryAbi = "armeabi-v7a", isArm64 = false,
+            isConnected = true, isUnmeteredNetwork = true, thermalLevel = DeviceThermalLevel.NORMAL,
+            batteryPercent = 80, isCharging = false
+        )
+        assertFalse(localProvider.evaluateLoadSafety(OfflineModelCatalog.bundledModel, 1024, arm32Caps).safe)
+    }
+
+    // 12. Phase 6: Required Apache-2.0 and MIT notices bundled in assets
+    @Test
+    fun `THIRD_PARTY_NOTICES asset exists and documents Qwen3 Apache-2_0 and llama_cpp MIT licenses`() {
+        val noticesFile = File("src/main/assets/THIRD_PARTY_NOTICES.txt")
+        assertTrue("Expected THIRD_PARTY_NOTICES.txt at ${noticesFile.absolutePath}", noticesFile.exists())
+        val text = noticesFile.readText()
+        assertTrue(text.contains("Qwen3-0.6B"))
+        assertTrue(text.contains("Apache License, Version 2.0"))
+        assertTrue(text.contains("0ed6dab036349ba8198324c70002a15397e8bdeb06748eee5c631f872e1eaf2f"))
+        assertTrue(text.contains("MIT License"))
+        assertTrue(text.contains("The ggml authors"))
+        assertTrue(text.contains("7b923e60af99239b876f33c192b736623ab573cf"))
     }
 }

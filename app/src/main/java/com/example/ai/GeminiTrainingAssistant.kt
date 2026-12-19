@@ -452,7 +452,10 @@ class GeminiTrainingAssistant(
             zeroCostProviders = zeroCostList,
             offlineProvider = offlineProvider,
             backendClient = bc,
-            initialOperationMode = initialMode
+            initialOperationMode = initialMode,
+            networkAvailabilityProvider = {
+                context?.let { com.example.offline.DeviceCapabilityInspector.isInternetConnected(it) } ?: true
+            }
         )
     }
 

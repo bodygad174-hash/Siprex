@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,27 +14,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,29 +46,59 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.offline.DeviceCapabilitiesSnapshot
+import com.example.offline.LoadedLocalModelInfo
 import com.example.offline.OfflineDownloadStatus
-import com.example.offline.OfflineGgufModelSpec
+import com.example.offline.OfflineModelCatalog
 import com.example.offline.OfflineModelItemState
 
+data class LocalChatMessage(
+    val id: String,
+    val isUser: Boolean,
+    val text: String
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OfflineAiManagerScreen(
     deviceCaps: DeviceCapabilitiesSnapshot,
     modelStates: Map<String, OfflineModelItemState>,
     nativeEngineAvailable: Boolean,
+    loadedModel: LoadedLocalModelInfo? = null,
+    isLoadingModel: Boolean = false,
+    isGenerating: Boolean = false,
+    engineError: String? = null,
+    chatMessages: List<LocalChatMessage> = emptyList(),
     onRefreshDeviceCaps: () -> Unit,
-    onStartOrResumeDownload: (modelId: String, userConsented: Boolean, allowMetered: Boolean) -> Unit,
-    onPauseDownload: (modelId: String) -> Unit,
-    onDeleteModel: (modelId: String) -> Unit,
+    onStartOrResumeDownload: (modelId: String, userConsented: Boolean, allowMetered: Boolean) -> Unit = { _, _, _ -> },
+    onPauseDownload: (modelId: String) -> Unit = {},
+    onCancelDownload: (modelId: String) -> Unit = {},
+    onDeleteModel: (modelId: String) -> Unit = {},
+    onLoadModel: (modelId: String, contextLength: Int) -> Unit = { _, _ -> },
+    onUnloadModel: () -> Unit = {},
+    onSendChatPrompt: (prompt: String, maxTokens: Int) -> Unit = { _, _ -> },
+    onStopGeneration: () -> Unit = {},
+    onClearChat: () -> Unit = {},
+    onSelectLocalMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    var pendingConsentSpec by remember { mutableStateOf<OfflineGgufModelSpec?>(null) }
-    var allowCellularInDialog by remember { mutableStateOf(false) }
+    var selectedContextLength by remember {
+        mutableIntStateOf(deviceCaps.recommendedContextLength.coerceIn(1024, 4096))
+    }
+    var selectedMaxTokens by remember { mutableIntStateOf(256) }
+    var promptInput by remember { mutableStateOf("") }
+
+    val bundledItem = modelStates[OfflineModelCatalog.BUNDLED_MODEL_ID]
+        ?: OfflineModelItemState(
+            spec = OfflineModelCatalog.bundledModel,
+            status = OfflineDownloadStatus.BUNDLED_READY_TO_EXTRACT,
+            isBundledAsset = true
+        )
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Honest Native GGUF Engine Readiness Banner
+        // Native llama.cpp Engine Readiness Banner
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -74,7 +108,7 @@ fun OfflineAiManagerScreen(
                 containerColor = if (nativeEngineAvailable) {
                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                 } else {
-                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
                 }
             ),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
@@ -85,24 +119,85 @@ fun OfflineAiManagerScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "محرك الذكاء المحلي (Offline Programming AI)",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "الذكاء المحلي المدمج (بدون إنترنت)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = if (nativeEngineAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    ) {
+                        Text(
+                            text = if (nativeEngineAvailable) "llama.cpp ${OfflineModelCatalog.LLAMA_CPP_TAG}" else "غير متاح",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (nativeEngineAvailable) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onError,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Text(
                     text = if (nativeEngineAvailable) {
-                        "المكتبة الأصلية llama.cpp JNI متاحة — يمكن تشغيل نماذج GGUF محلياً بالكامل بدون إنترنت."
+                        "النموذج مدمج داخل التطبيق مباشرةً — لا حاجة لتحميل أي ملفات خارجية أو استخدام الإنترنت للتشغيل المحلي. تبقى خدمات Gemini و OpenRouter السحابية متاحة عند الاتصال."
                     } else {
-                        "تنبيه شفاف: المكتبة الأصلية (libsiprex_llama.so) غير مدمجة في حزمة البناء الحالية؛ تنزيل وفحص GGUF وSHA-256 والتحليل السكوني تعمل بالكامل، وللتشغيل العصبي الفعلي على الجهاز يجب البناء مع Android NDK."
+                        "المكتبة الأصلية libsiprex_llama.so غير متاحة على هذه المعمارية (يتطلب arm64-v8a). تبقى الخدمات السحابية متاحة عند توفر الإنترنت."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (loadedModel != null) {
+                    val measuredText = if (loadedModel.measuredRamDeltaMb > 0L) {
+                        "مقاس: ~${loadedModel.measuredRamDeltaMb} MB • متاح: ${loadedModel.availableRamAfterLoadMb} MB"
+                    } else {
+                        "تقديري: ~${loadedModel.estimatedRamMb} MB"
+                    }
+                    Text(
+                        text = "محمّل حالياً: ${loadedModel.displayName} • ctx=${loadedModel.contextLength} • threads=${loadedModel.threads} • $measuredText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (!engineError.isNullOrBlank()) {
+                    Text(
+                        text = engineError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onSelectLocalMode,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("activate_local_ai_mode_button")
+                    ) {
+                        Text("تفعيل وضع المحلي فقط")
+                    }
+                    if (loadedModel != null) {
+                        OutlinedButton(
+                            onClick = onUnloadModel,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("offline_unload_model_button")
+                        ) {
+                            Text("تفريغ الذاكرة")
+                        }
+                    }
+                }
             }
         }
 
-        // Device Hardware Inspection Card
+        // Device Hardware Inspection & Safe Context/Generation Config
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -128,7 +223,7 @@ fun OfflineAiManagerScreen(
                     ) {
                         Icon(Icons.Rounded.Memory, contentDescription = "مواصفات الجهاز", tint = MaterialTheme.colorScheme.primary)
                         Text(
-                            text = "فحص قدرات الجهاز",
+                            text = "فحص توافق الجهاز",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -144,19 +239,53 @@ fun OfflineAiManagerScreen(
                 }
 
                 Text(
+                    text = "التصنيف: ${deviceCaps.compatibilityTier.labelArabic}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (deviceCaps.canRunLocalSafely) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                Text(
                     text = "الذاكرة: ${deviceCaps.availableRamMb} / ${deviceCaps.totalRamMb} MB متاحة • التخزين الحر: ${deviceCaps.freeDiskMb} MB",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    text = "المعالج: ${deviceCaps.cpuCores} أنوية (${deviceCaps.primaryAbi.ifBlank { "arm64-v8a" }}) • الحرارة: ${deviceCaps.thermalLevel.name} • الشبكة: ${if (deviceCaps.isUnmeteredNetwork) "Wi-Fi غير محدود" else if (deviceCaps.isConnected) "بيانات محدودة" else "غير متصل"}",
+                    text = "المعالج: ${deviceCaps.cpuCores} أنوية (${deviceCaps.primaryAbi.ifBlank { "arm64-v8a" }}) • الحرارة: ${deviceCaps.thermalLevel.labelArabic}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
                 Text(
-                    text = "الخيوط المقترحة: ${deviceCaps.recommendedThreads} threads • سياق مقترح: ${deviceCaps.recommendedContextLength} tokens",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    text = "حجم السياق (Context Window):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
                 )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1024, 2048, 4096).forEach { ctx ->
+                        FilterChip(
+                            selected = selectedContextLength == ctx,
+                            onClick = { selectedContextLength = ctx },
+                            label = { Text("$ctx") },
+                            modifier = Modifier.testTag("offline_ctx_${ctx}_chip")
+                        )
+                    }
+                }
+
+                Text(
+                    text = "حد التوليد الأقصى (Max Tokens):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(128, 256, 512, 1024).forEach { maxTok ->
+                        FilterChip(
+                            selected = selectedMaxTokens == maxTok,
+                            onClick = { selectedMaxTokens = maxTok },
+                            label = { Text("$maxTok") },
+                            modifier = Modifier.testTag("offline_max_tokens_${maxTok}_chip")
+                        )
+                    }
+                }
+
                 deviceCaps.suitabilityWarning?.let { warning ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -179,94 +308,172 @@ fun OfflineAiManagerScreen(
             }
         }
 
-        // GGUF Model Cards
-        modelStates.values.forEach { item ->
-            val isRecommended = deviceCaps.recommendedModelId == item.spec.id
-            OfflineModelCard(
-                item = item,
-                isRecommended = isRecommended,
-                onRequestDownload = {
-                    allowCellularInDialog = false
-                    pendingConsentSpec = item.spec
-                },
-                onResume = { onStartOrResumeDownload(item.spec.id, true, !deviceCaps.isUnmeteredNetwork) },
-                onPause = { onPauseDownload(item.spec.id) },
-                onDelete = { onDeleteModel(item.spec.id) }
-            )
-        }
-    }
+        // Single Bundled Model Card (Zero separate download screen)
+        BundledOfflineModelCard(
+            item = bundledItem,
+            isLoaded = loadedModel?.modelId == bundledItem.spec.id,
+            isLoadingModel = isLoadingModel,
+            nativeEngineAvailable = nativeEngineAvailable,
+            estimatedRamMb = bundledItem.spec.estimateRequiredRamMb(selectedContextLength),
+            onLoad = { onLoadModel(bundledItem.spec.id, selectedContextLength) },
+            onUnload = onUnloadModel
+        )
 
-    pendingConsentSpec?.let { spec ->
-        val sizeMb = spec.expectedSizeBytes / (1024L * 1024L)
-        AlertDialog(
-            onDismissRequest = { pendingConsentSpec = null },
-            title = { Text("تأكيد تنزيل النموذج المحلي") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "سيتم تنزيل ${spec.displayName} (${sizeMb} MB) من HuggingFace إلى مجلد التطبيق الخاص.\n" +
-                            "الترخيص: ${spec.license} • بصمة SHA-256 ستُفحص تلقائياً بعد الاكتمال."
-                    )
-                    if (!deviceCaps.isUnmeteredNetwork) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Checkbox(
-                                checked = allowCellularInDialog,
-                                onCheckedChange = { allowCellularInDialog = it }
-                            )
-                            Text(
-                                text = "أوافق على التنزيل عبر بيانات الجوال (حجم كبير)",
-                                style = MaterialTheme.typography.bodySmall
-                            )
+        // Integrated Local AI Chat Panel
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("offline_chat_card"),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "محادثة مباشرة بدون إنترنت",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (chatMessages.isNotEmpty()) {
+                        TextButton(onClick = onClearChat, modifier = Modifier.height(48.dp)) {
+                            Text("مسح")
                         }
                     }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingConsentSpec = null
-                        onStartOrResumeDownload(spec.id, true, allowCellularInDialog)
-                    },
-                    modifier = Modifier.testTag("offline_confirm_consent_button")
+
+                if (chatMessages.isEmpty()) {
+                    Text(
+                        text = if (loadedModel != null) {
+                            "النموذج المدمج جاهز — اكتب سؤالاً بالعربية أو الإنجليزية أو البرمجة."
+                        } else {
+                            "اضغط 'تحميل النموذج المدمج' أعلاه لبدء المحادثة الفورية بدون إنترنت."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        chatMessages.forEach { msg ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (msg.isUser) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = (if (msg.isUser) "أنت: " else "Siprex المحلي: ") + msg.text,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (msg.isUser) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = promptInput,
+                    onValueChange = { promptInput = it },
+                    label = { Text("اكتب سؤالك بالعربية أو الإنجليزية أو الكود...") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("offline_chat_input"),
+                    maxLines = 4
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("موافق، ابدأ التنزيل")
+                    if (isGenerating) {
+                        Button(
+                            onClick = onStopGeneration,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("offline_stop_button")
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = "إيقاف التوليد", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("إيقاف التوليد")
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                val text = promptInput.trim()
+                                if (text.isNotEmpty()) {
+                                    onSendChatPrompt(text, selectedMaxTokens)
+                                    promptInput = ""
+                                }
+                            },
+                            enabled = loadedModel != null && promptInput.isNotBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("offline_send_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = "إرسال",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("إرسال محلياً")
+                        }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingConsentSpec = null }) {
-                    Text("إلغاء")
-                }
-            },
-            modifier = Modifier.testTag("offline_consent_dialog")
-        )
+            }
+        }
     }
 }
 
 @Composable
-private fun OfflineModelCard(
+private fun BundledOfflineModelCard(
     item: OfflineModelItemState,
-    isRecommended: Boolean,
-    onRequestDownload: () -> Unit,
-    onResume: () -> Unit,
-    onPause: () -> Unit,
-    onDelete: () -> Unit
+    isLoaded: Boolean,
+    isLoadingModel: Boolean,
+    nativeEngineAvailable: Boolean,
+    estimatedRamMb: Long,
+    onLoad: () -> Unit,
+    onUnload: () -> Unit
 ) {
     val spec = item.spec
     val sizeMb = spec.expectedSizeBytes / (1024L * 1024L)
-    val downloadedMb = item.downloadedBytes / (1024L * 1024L)
+    val preparedMb = item.downloadedBytes / (1024L * 1024L)
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("offline_model_card_${spec.id}"),
+            .testTag("offline_bundled_model_card"),
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
-            if (isRecommended) 1.5.dp else 1.dp,
-            if (isRecommended) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+            if (isLoaded) 1.5.dp else 1.dp,
+            if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
         )
     ) {
         Column(
@@ -286,23 +493,21 @@ private fun OfflineModelCard(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
-                if (isRecommended) {
-                    Surface(
-                        shape = RoundedCornerShape(99.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer
-                    ) {
-                        Text(
-                            text = "مُوصى به لجهازك",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = if (isLoaded) "محمّل ويعمل" else "مدمج في التطبيق",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isLoaded) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
             }
 
             Text(
-                text = "الحجم: ~$sizeMb MB • الترخيص: ${spec.license} • الرام المطلوبة: ${spec.minRecommendedRamMb} MB+",
+                text = "الحجم: $sizeMb MB • الترخيص: ${spec.license} • الرام المقدّرة للسياق المختار: ~$estimatedRamMb MB",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -311,13 +516,12 @@ private fun OfflineModelCard(
                 style = MaterialTheme.typography.bodySmall
             )
             Text(
-                text = "SHA-256: ${spec.sha256.take(16)}...",
+                text = "SHA-256: ${spec.sha256.take(16)}... • التراخيص: Qwen3-0.6B (Apache-2.0) • llama.cpp v1.2.0 (MIT) في THIRD_PARTY_NOTICES.txt",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (item.status == OfflineDownloadStatus.DOWNLOADING ||
-                item.status == OfflineDownloadStatus.PAUSED ||
+            if (item.status == OfflineDownloadStatus.EXTRACTING ||
                 item.status == OfflineDownloadStatus.VERIFYING
             ) {
                 LinearProgressIndicator(
@@ -327,7 +531,11 @@ private fun OfflineModelCard(
                         .height(8.dp)
                 )
                 Text(
-                    text = "${downloadedMb} / ${sizeMb} MB (${(item.progressFraction * 100).toInt()}%) • ${item.status.name}",
+                    text = if (item.status == OfflineDownloadStatus.VERIFYING) {
+                        "جارٍ فحص SHA-256 وترويسة GGUF..."
+                    } else {
+                        "جارٍ تجهيز النموذج المدمج على الجهاز: $preparedMb / $sizeMb MB (${(item.progressFraction * 100).toInt()}%)"
+                    },
                     style = MaterialTheme.typography.labelSmall
                 )
             }
@@ -337,11 +545,23 @@ private fun OfflineModelCard(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                 ) {
-                    Text(
-                        text = "جاهز على الجهاز • ترويسة GGUF صالحة (v${item.headerInfo?.formatVersion ?: 3}, ${item.headerInfo?.tensorCount ?: 0} tensors) • SHA-256 مُطابق",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(8.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "مهيّأ وموثّق على الجهاز (GGUF v${item.headerInfo?.formatVersion ?: 3}, ${item.headerInfo?.tensorCount ?: 0} tensors)" +
+                                if (item.verifiedSha256) " • SHA-256 مُطابق" else "",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
 
@@ -357,75 +577,35 @@ private fun OfflineModelCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                when (item.status) {
-                    OfflineDownloadStatus.NOT_INSTALLED,
-                    OfflineDownloadStatus.FAILED,
-                    OfflineDownloadStatus.WIFI_REQUIRED,
-                    OfflineDownloadStatus.INSUFFICIENT_STORAGE -> {
-                        Button(
-                            onClick = onRequestDownload,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("offline_download_button_${spec.id}")
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("تنزيل النموذج")
-                        }
-                    }
-                    OfflineDownloadStatus.DOWNLOADING -> {
-                        OutlinedButton(
-                            onClick = onPause,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("offline_pause_button_${spec.id}")
-                        ) {
-                            Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("إيقاف مؤقت")
-                        }
-                    }
-                    OfflineDownloadStatus.PAUSED -> {
-                        Button(
-                            onClick = onResume,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("offline_resume_button_${spec.id}")
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("استئناف")
-                        }
-                    }
-                    OfflineDownloadStatus.VERIFYING -> {
-                        OutlinedButton(
-                            onClick = {},
-                            enabled = false,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                        ) {
-                            Text("جارٍ فحص SHA-256 و GGUF...")
-                        }
-                    }
-                    OfflineDownloadStatus.READY -> {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
-                }
-
-                if (item.downloadedBytes > 0L || item.status == OfflineDownloadStatus.READY || item.status == OfflineDownloadStatus.PAUSED) {
+                if (isLoaded) {
                     OutlinedButton(
-                        onClick = onDelete,
+                        onClick = onUnload,
                         modifier = Modifier
+                            .weight(1f)
                             .height(48.dp)
-                            .testTag("offline_delete_button_${spec.id}")
+                            .testTag("offline_unload_button_${spec.id}")
                     ) {
-                        Icon(Icons.Rounded.Delete, contentDescription = "حذف النموذج", modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("حذف")
+                        Text("تفريغ النموذج")
+                    }
+                } else {
+                    Button(
+                        onClick = onLoad,
+                        enabled = nativeEngineAvailable && !isLoadingModel &&
+                            item.status != OfflineDownloadStatus.EXTRACTING &&
+                            item.status != OfflineDownloadStatus.VERIFYING,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("offline_load_button_${spec.id}")
+                    ) {
+                        if (isLoadingModel) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text("تحميل النموذج المدمج")
+                        }
                     }
                 }
             }
